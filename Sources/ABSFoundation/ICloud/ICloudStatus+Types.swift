@@ -1,0 +1,216 @@
+public import CloudKit
+public import CoreData
+public import Foundation
+import OSLog
+
+private let logger = Logger(subsystem: "ABSFoundation", category: "ICloudStatus")
+
+extension ICloudStatus {
+    /// The iCloud account state, mirroring `CKAccountStatus` so tests can build one without CloudKit.
+    public enum Account : Sendable, Equatable {
+        case available
+        case noAccount
+        case restricted
+        case temporarilyUnavailable
+        case couldNotDetermine
+
+        public init(_ status: CKAccountStatus) {
+            switch status {
+            case .available: self = .available
+            case .noAccount: self = .noAccount
+            case .restricted: self = .restricted
+            case .temporarilyUnavailable: self = .temporarilyUnavailable
+            case .couldNotDetermine: self = .couldNotDetermine
+            @unknown default: self = .couldNotDetermine
+            }
+        }
+
+        /// Reads the account status of the CloudKit container `identifier`, or of the app's default container when
+        /// `identifier` is `nil`. A failed check is ``couldNotDetermine``.
+        ///
+        /// Only call this from a build with the iCloud entitlement: CloudKit traps without it.
+        public static func current(containerIdentifier identifier: String?) async -> Account {
+            let container = identifier.map(CKContainer.init(identifier:)) ?? .default()
+            do {
+                return Account(try await container.accountStatus())
+            } catch {
+                logger.error("Checking the iCloud account failed: \(error.localizedDescription)")
+                return .couldNotDetermine
+            }
+        }
+    }
+
+    /// Why the store isn't syncing through iCloud. Declared in the order they're reported when several apply.
+    public enum Issue : String, Sendable, CaseIterable {
+        /// The CloudKit-backed store failed to open, so this session writes to the same file without CloudKit.
+        case localFallback
+        /// Signed out of iCloud, or iCloud is turned off for the app.
+        case noAccount
+        /// Screen Time or device management blocks iCloud.
+        case restricted
+        /// The account is signed in but needs the user's attention, such as re-entering their password.
+        case accountNeedsAttention
+        /// iCloud storage is full.
+        case quotaExceeded
+        /// CloudKit is off by configuration or for an in-memory store.
+        case disabled
+
+        /// The issue a CloudKit error points to, or `nil` for errors that are transient or that the user can't act
+        /// on, like a dropped connection.
+        public init?(cloudKitError error: any Error) {
+            let nsError = error as NSError
+            if nsError.domain == CKError.errorDomain,
+               let issue = Self.issue(for: CKError.Code(rawValue: nsError.code), userInfo: nsError.userInfo) {
+                self = issue
+                return
+            }
+            guard let issue = nsError.underlyingErrors.lazy.compactMap(Issue.init(cloudKitError:)).first else {
+                return nil
+            }
+            self = issue
+        }
+
+        private static func issue(for code: CKError.Code?, userInfo: [String: Any]) -> Issue? {
+            switch code {
+            case .quotaExceeded:
+                .quotaExceeded
+            case .notAuthenticated:
+                .noAccount
+            case .accountTemporarilyUnavailable:
+                .accountNeedsAttention
+            case .managedAccountRestricted:
+                .restricted
+            case .partialFailure:
+                reported(among: (userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: any Error] ?? [:])
+                    .values.compactMap(Issue.init(cloudKitError:)))
+            default:
+                nil
+            }
+        }
+
+        static func reported(among issues: some Collection<Issue>) -> Issue? {
+            allCases.first(where: issues.contains)
+        }
+    }
+
+    /// Whether the store is syncing through iCloud, and if not, why.
+    public enum State : Sendable, Equatable {
+        /// The account check hasn't answered yet.
+        case checking
+        case syncing
+        /// The account check failed and no sync error explains anything, so there's nothing to tell the user to fix.
+        case unknown
+        case notSyncing(Issue)
+
+        /// Problems that keep the store or account from syncing outrank errors reported by sync events.
+        public init(mode: DataStoreManager.Mode, account: Account?, eventIssue: Issue?) {
+            switch (mode, account) {
+            case (.local, _):
+                self = .notSyncing(.disabled)
+            case (.localFallback, _):
+                self = .notSyncing(.localFallback)
+            case (.cloudKit, nil):
+                self = .checking
+            case (.cloudKit, .noAccount):
+                self = .notSyncing(.noAccount)
+            case (.cloudKit, .restricted):
+                self = .notSyncing(.restricted)
+            case (.cloudKit, .temporarilyUnavailable):
+                self = .notSyncing(.accountNeedsAttention)
+            case (.cloudKit, .available):
+                self = eventIssue.map(State.notSyncing) ?? .syncing
+            case (.cloudKit, .couldNotDetermine):
+                self = eventIssue.map(State.notSyncing) ?? .unknown
+            }
+        }
+
+        public var issue: Issue? {
+            guard case .notSyncing(let issue) = self else { return nil }
+            return issue
+        }
+    }
+
+    /// One `NSPersistentCloudKitContainer` setup, import or export, as a value that can cross isolation boundaries.
+    public struct Event : Sendable, Equatable {
+        public enum Kind : Sendable, Hashable {
+            case setup
+            case `import`
+            case export
+        }
+
+        public let kind: Kind
+        /// When the event finished, or `nil` while it's in flight.
+        public let endDate: Date?
+        public let succeeded: Bool
+        /// What the user can do about the failure, when there is something.
+        public let issue: Issue?
+        public let errorDescription: String?
+
+        public var isFinished: Bool { endDate != nil }
+
+        public init(kind: Kind, endDate: Date?, succeeded: Bool, issue: Issue? = nil, errorDescription: String? = nil) {
+            self.kind = kind
+            self.endDate = endDate
+            self.succeeded = succeeded
+            self.issue = issue
+            self.errorDescription = errorDescription
+        }
+
+        public init?(_ event: NSPersistentCloudKitContainer.Event) {
+            let kind: Kind
+            switch event.type {
+            case .setup: kind = .setup
+            case .import: kind = .import
+            case .export: kind = .export
+            @unknown default: return nil
+            }
+            if let error = event.error {
+                logger.error("CloudKit \(String(describing: kind), privacy: .public) failed: \(error.localizedDescription)")
+            }
+            self.init(
+                kind: kind,
+                endDate: event.endDate,
+                succeeded: event.succeeded,
+                issue: event.error.flatMap(Issue.init(cloudKitError:)),
+                errorDescription: event.error?.localizedDescription
+            )
+        }
+
+        /// The CloudKit events of every container in the process. SwiftData mirrors through an internal
+        /// `NSPersistentCloudKitContainer`, which still posts them.
+        public static func stream() -> AsyncStream<Event> {
+            AsyncStream { continuation in
+                nonisolated(unsafe) let observer = NotificationCenter.default.addObserver(
+                    forName: NSPersistentCloudKitContainer.eventChangedNotification,
+                    object: nil,
+                    queue: nil
+                ) { notification in
+                    guard let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
+                            as? NSPersistentCloudKitContainer.Event,
+                          let value = Event(event)
+                    else { return }
+                    continuation.yield(value)
+                }
+                continuation.onTermination = { _ in
+                    NotificationCenter.default.removeObserver(observer)
+                }
+            }
+        }
+    }
+
+    /// The most recent sync event that failed.
+    public struct Failure : Sendable, Equatable {
+        public let kind: Event.Kind
+        public let date: Date
+        public let issue: Issue?
+        /// CloudKit's description of the error, when the event carried one.
+        public let message: String?
+
+        public init(kind: Event.Kind, date: Date, issue: Issue?, message: String?) {
+            self.kind = kind
+            self.date = date
+            self.issue = issue
+            self.message = message
+        }
+    }
+}
