@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 extension ICloudStatus {
     /// How waiting for the first CloudKit import ended.
@@ -16,37 +17,54 @@ extension ICloudStatus {
     /// synced yet, such as before seeding onboarding data.
     ///
     /// Nothing guarantees an event ever arrives (a device with no network stays silent), so `timeout` is the floor,
-    /// not the expected path. An account that is temporarily unavailable or couldn't be checked keeps waiting, since
-    /// an import may still land.
+    /// not the expected path. It holds even if `fetchAccount` never returns. An account that is temporarily
+    /// unavailable or couldn't be checked keeps waiting, since an import may still land.
+    ///
+    /// Only events posted after `events` was created count. Create it before loading the store so an import that
+    /// finishes during the load isn't missed:
+    ///
+    /// ```swift
+    /// let events = ICloudStatus.Event.stream()
+    /// await dataStore.load()
+    /// let initialImport = await ICloudStatus.waitForInitialImport(fetchAccount: fetch, events: events)
+    /// ```
     ///
     /// - Parameters:
     ///   - timeout: How long to wait before giving up.
     ///   - fetchAccount: Reads the current iCloud account, such as ``Account/current(containerIdentifier:)``.
-    ///   - events: The sync events to watch. Subscribed before the account check so an import that lands while it's
-    ///     in flight still counts.
+    ///   - events: The sync events to watch.
     nonisolated public static func waitForInitialImport(
         timeout: Duration = .seconds(30),
         fetchAccount: @escaping @Sendable () async -> Account,
-        events: @escaping @Sendable () -> AsyncStream<Event> = Event.stream
+        events: AsyncStream<Event> = Event.stream()
     ) async -> InitialImport {
-        let events = events()
-        return await withTaskGroup(of: InitialImport.self) { group in
-            group.addTask {
-                async let imported = importCompleted(events)
-                switch await fetchAccount() {
-                case .noAccount, .restricted:
-                    return .noAccount
-                case .available, .temporarilyUnavailable, .couldNotDetermine:
-                    return await imported ? .imported : .timedOut
-                }
-            }
-            group.addTask {
+        let outcome = FirstOutcome()
+        let racers = [
+            Task { outcome.resolve(await initialImport(events: events, fetchAccount: fetchAccount)) },
+            Task {
                 try? await Task.sleep(for: timeout)
-                return .timedOut
-            }
-            let result = await group.next() ?? .timedOut
-            group.cancelAll()
-            return result
+                outcome.resolve(.timedOut)
+            },
+        ]
+        let result = await withTaskCancellationHandler {
+            await outcome.value
+        } onCancel: {
+            outcome.resolve(.timedOut)
+        }
+        racers.forEach { $0.cancel() }
+        return result
+    }
+
+    nonisolated private static func initialImport(
+        events: AsyncStream<Event>,
+        fetchAccount: @Sendable () async -> Account
+    ) async -> InitialImport {
+        async let imported = importCompleted(events)
+        switch await fetchAccount() {
+        case .noAccount, .restricted:
+            return .noAccount
+        case .available, .temporarilyUnavailable, .couldNotDetermine:
+            return await imported ? .imported : .timedOut
         }
     }
 
@@ -56,5 +74,43 @@ extension ICloudStatus {
             return true
         }
         return false
+    }
+}
+
+/// Hands back the first result resolved, without waiting for whatever produces the others to finish.
+private final class FirstOutcome : Sendable {
+    private enum State {
+        case waiting(CheckedContinuation<ICloudStatus.InitialImport, Never>?)
+        case resolved(ICloudStatus.InitialImport)
+    }
+
+    private let state = Mutex(State.waiting(nil))
+
+    var value: ICloudStatus.InitialImport {
+        get async {
+            await withCheckedContinuation { continuation in
+                let resolved: ICloudStatus.InitialImport? = state.withLock { state in
+                    switch state {
+                    case .waiting:
+                        state = .waiting(continuation)
+                        return nil
+                    case .resolved(let result):
+                        return result
+                    }
+                }
+                if let resolved {
+                    continuation.resume(returning: resolved)
+                }
+            }
+        }
+    }
+
+    func resolve(_ result: ICloudStatus.InitialImport) {
+        let continuation = state.withLock { state -> CheckedContinuation<ICloudStatus.InitialImport, Never>? in
+            guard case .waiting(let continuation) = state else { return nil }
+            state = .resolved(result)
+            return continuation
+        }
+        continuation?.resume(returning: result)
     }
 }

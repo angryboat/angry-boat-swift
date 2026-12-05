@@ -1,5 +1,7 @@
 import CloudKit
 import Foundation
+import Observation
+import Synchronization
 import Testing
 
 @testable
@@ -7,12 +9,20 @@ import ABSFoundation
 
 @MainActor
 @Suite struct `iCloud Status` {
-    private func makeDefaults() throws -> UserDefaults {
-        try #require(UserDefaults(suiteName: "ICloudStatusTests-\(UUID().uuidString)"))
+    private func withDefaults(_ body: @MainActor (UserDefaults) async throws -> Void) async throws {
+        let name = "ICloudStatusTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        try await body(defaults)
     }
 
-    private func status(mode: DataStoreManager.Mode = .cloudKit, account: ICloudStatus.Account = .available, defaults: UserDefaults? = nil) -> ICloudStatus {
-        ICloudStatus(mode: mode, defaults: defaults) { account }
+    private func status(
+        mode: DataStoreManager.Mode = .cloudKit,
+        account: ICloudStatus.Account = .available,
+        defaults: UserDefaults? = nil,
+        defaultsKey: String = "ICloudStatus"
+    ) -> ICloudStatus {
+        ICloudStatus(mode: mode, defaults: defaults, defaultsKey: defaultsKey) { account }
     }
 
     @Test(arguments: [
@@ -78,6 +88,19 @@ import ABSFoundation
     }
 
     @Test
+    func `only a named container gives an identifier`() {
+        #expect(ICloudStatus.containerIdentifier(.container("iCloud.com.example")) == "iCloud.com.example")
+        #expect(ICloudStatus.containerIdentifier(.automatic) == nil)
+        #expect(ICloudStatus.containerIdentifier(.disabled) == nil)
+    }
+
+    @Test
+    func `cloudkit disabled by configuration overrides the mode`() {
+        let status = ICloudStatus(mode: .cloudKit, cloudKit: .disabled, defaults: nil)
+        #expect(status.state == .notSyncing(.disabled))
+    }
+
+    @Test
     func `in flight events are ignored`() {
         let status = status()
 
@@ -88,18 +111,28 @@ import ABSFoundation
     }
 
     @Test
-    func `successful imports and exports are kept across launches`() throws {
-        let defaults = try makeDefaults()
-        let importedAt = Date(timeIntervalSince1970: 1_000)
-        let exportedAt = Date(timeIntervalSince1970: 2_000)
-        let status = status(defaults: defaults)
+    func `successful imports and exports are kept across launches`() async throws {
+        try await withDefaults { defaults in
+            let importedAt = Date(timeIntervalSince1970: 1_000)
+            let exportedAt = Date(timeIntervalSince1970: 2_000)
+            let status = status(defaults: defaults)
 
-        status.record(.init(kind: .import, endDate: importedAt, succeeded: true))
-        status.record(.init(kind: .export, endDate: exportedAt, succeeded: true))
+            status.record(.init(kind: .import, endDate: importedAt, succeeded: true))
+            status.record(.init(kind: .export, endDate: exportedAt, succeeded: true))
 
-        let relaunched = self.status(defaults: defaults)
-        #expect(relaunched.lastImport == importedAt)
-        #expect(relaunched.lastExport == exportedAt)
+            let relaunched = self.status(defaults: defaults)
+            #expect(relaunched.lastImport == importedAt)
+            #expect(relaunched.lastExport == exportedAt)
+        }
+    }
+
+    @Test
+    func `stores with different keys keep their own timestamps`() async throws {
+        try await withDefaults { defaults in
+            status(defaults: defaults, defaultsKey: "First").record(.init(kind: .import, endDate: .now, succeeded: true))
+
+            #expect(status(defaults: defaults, defaultsKey: "Second").lastImport == nil)
+        }
     }
 
     @Test
@@ -116,19 +149,37 @@ import ABSFoundation
     }
 
     @Test
-    func `a success clears its own kind's issue but not another's`() async {
+    func `a success clears only its own kind's issue and failure`() async {
         let status = status()
         await status.refreshAccount()
 
         status.record(.init(kind: .export, endDate: .now, succeeded: false, issue: .quotaExceeded))
         status.record(.init(kind: .import, endDate: .now, succeeded: true))
 
-        #expect(status.lastFailure == nil)
+        #expect(status.lastFailure?.kind == .export)
         #expect(status.state == .notSyncing(.quotaExceeded))
 
         status.record(.init(kind: .export, endDate: .now, succeeded: true))
 
+        #expect(status.lastFailure == nil)
         #expect(status.state == .syncing)
+    }
+
+    @Test
+    func `a success that changes nothing doesn't notify observers`() async {
+        let status = status()
+        await status.refreshAccount()
+        let changed = Flag()
+
+        withObservationTracking {
+            _ = status.state
+            _ = status.lastFailure
+        } onChange: {
+            changed.set()
+        }
+        status.record(.init(kind: .setup, endDate: .now, succeeded: true))
+
+        #expect(!changed.isSet)
     }
 
     @Test
@@ -144,14 +195,59 @@ import ABSFoundation
     }
 
     @Test
-    func `an account change clears issues from the previous account`() async {
-        let status = status()
+    func `an account change forgets what described the previous account`() async throws {
+        try await withDefaults { defaults in
+            let status = status(defaults: defaults)
+            status.record(.init(kind: .import, endDate: .now, succeeded: true))
+            status.record(.init(kind: .export, endDate: .now, succeeded: false, issue: .quotaExceeded))
+
+            await status.accountChanged()
+
+            #expect(status.state == .syncing)
+            #expect(status.lastFailure == nil)
+            #expect(status.lastImport == nil)
+            #expect(self.status(defaults: defaults).lastImport == nil)
+        }
+    }
+
+    @Test
+    func `an account change reads as checking until the recheck answers`() async {
+        let probe = StateProbe()
+        let status = ICloudStatus(mode: .cloudKit, defaults: nil) {
+            await probe.capture()
+            return .available
+        }
+        probe.status = status
+        await status.refreshAccount()
         status.record(.init(kind: .export, endDate: .now, succeeded: false, issue: .quotaExceeded))
 
         await status.accountChanged()
 
+        #expect(probe.seen == [.checking, .checking])
         #expect(status.state == .syncing)
-        #expect(status.lastFailure == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `an account change during the first check is rechecked`() async {
+        let checks = Counter()
+        let (checked, continuation) = AsyncStream<Int>.makeStream()
+        let status = ICloudStatus(mode: .cloudKit, defaults: nil) {
+            let count = checks.increment()
+            if count == 1 {
+                NotificationCenter.default.post(name: .CKAccountChanged, object: nil)
+            }
+            continuation.yield(count)
+            return count == 1 ? .available : .noAccount
+        }
+
+        let observing = Task { await status.observe() }
+        for await count in checked where count == 2 {
+            break
+        }
+        observing.cancel()
+        await observing.value
+
+        #expect(status.account == .noAccount)
     }
 
     @Test
@@ -196,16 +292,15 @@ import ABSFoundation
 
         let status = try #require(ICloudStatus(dataStore: manager, defaults: nil))
         #expect(status.state == .notSyncing(.disabled))
+        #expect(status.defaultsKey == "ICloudStatus.Test.sqlite")
     }
 }
 
 @Suite struct `iCloud Initial Import` {
-    private static func stream(_ events: [ICloudStatus.Event], finish: Bool = true) -> @Sendable () -> AsyncStream<ICloudStatus.Event> {
-        {
-            AsyncStream { continuation in
-                events.forEach { continuation.yield($0) }
-                if finish { continuation.finish() }
-            }
+    private static func stream(_ events: [ICloudStatus.Event], finish: Bool = true) -> AsyncStream<ICloudStatus.Event> {
+        AsyncStream { continuation in
+            events.forEach { continuation.yield($0) }
+            if finish { continuation.finish() }
         }
     }
 
@@ -220,15 +315,26 @@ import ABSFoundation
         #expect(result == .imported)
     }
 
+    @Test(arguments: [
+        ICloudStatus.Event(kind: .export, endDate: .now, succeeded: true),
+        .init(kind: .setup, endDate: .now, succeeded: true),
+        .init(kind: .import, endDate: nil, succeeded: true),
+        .init(kind: .import, endDate: .now, succeeded: false),
+    ])
+    func `only a finished successful import counts`(event: ICloudStatus.Event) async {
+        let result = await ICloudStatus.waitForInitialImport(fetchAccount: { .available }, events: Self.stream([event]))
+        #expect(result == .timedOut)
+    }
+
     @Test(arguments: [ICloudStatus.Account.noAccount, .restricted])
     func `an account that can never sync stops waiting`(account: ICloudStatus.Account) async {
         let result = await ICloudStatus.waitForInitialImport(fetchAccount: { account }, events: Self.stream([], finish: false))
         #expect(result == .noAccount)
     }
 
-    @Test
-    func `an undetermined account still counts an import`() async {
-        let result = await ICloudStatus.waitForInitialImport(fetchAccount: { .couldNotDetermine }, events: Self.stream([
+    @Test(arguments: [ICloudStatus.Account.available, .temporarilyUnavailable, .couldNotDetermine])
+    func `an account that may still sync counts an import`(account: ICloudStatus.Account) async {
+        let result = await ICloudStatus.waitForInitialImport(fetchAccount: { account }, events: Self.stream([
             .init(kind: .import, endDate: .now, succeeded: true),
         ]))
         #expect(result == .imported)
@@ -238,5 +344,85 @@ import ABSFoundation
     func `silence times out`() async {
         let result = await ICloudStatus.waitForInitialImport(timeout: .milliseconds(50), fetchAccount: { .available }, events: Self.stream([], finish: false))
         #expect(result == .timedOut)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func `the timeout holds while the account check hangs`() async {
+        let gate = Gate()
+        let result = await ICloudStatus.waitForInitialImport(
+            timeout: .milliseconds(50),
+            fetchAccount: {
+                await gate.wait()
+                return .available
+            },
+            events: Self.stream([], finish: false)
+        )
+        gate.open()
+        #expect(result == .timedOut)
+    }
+}
+
+@MainActor
+private final class StateProbe {
+    var status: ICloudStatus?
+    private(set) var seen: [ICloudStatus.State] = []
+
+    func capture() {
+        if let status {
+            seen.append(status.state)
+        }
+    }
+}
+
+private final class Flag : Sendable {
+    private let value = Mutex(false)
+
+    var isSet: Bool { value.withLock { $0 } }
+
+    func set() {
+        value.withLock { $0 = true }
+    }
+}
+
+private final class Counter : Sendable {
+    private let value = Mutex(0)
+
+    func increment() -> Int {
+        value.withLock { value in
+            value += 1
+            return value
+        }
+    }
+}
+
+private final class Gate : Sendable {
+    private struct State {
+        var isOpen = false
+        var waiter: CheckedContinuation<Void, Never>?
+    }
+
+    private let state = Mutex(State())
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let isOpen = state.withLock { state in
+                if !state.isOpen {
+                    state.waiter = continuation
+                }
+                return state.isOpen
+            }
+            if isOpen {
+                continuation.resume()
+            }
+        }
+    }
+
+    func open() {
+        let waiter = state.withLock { state in
+            state.isOpen = true
+            defer { state.waiter = nil }
+            return state.waiter
+        }
+        waiter?.resume()
     }
 }

@@ -22,27 +22,29 @@ public import Observation
 public final class ICloudStatus {
     public let mode: DataStoreManager.Mode
 
-    /// The iCloud account, or `nil` until the first check answers. Never checked unless ``mode`` is
-    /// ``DataStoreManager/Mode/cloudKit``.
+    /// The iCloud account, or `nil` until the first check answers and again while an account change is rechecked.
+    /// Never checked unless ``mode`` is ``DataStoreManager/Mode/cloudKit``.
     public private(set) var account: Account?
 
     /// When the last successful import finished. Kept in `UserDefaults` because events are process-local, so without
-    /// it a relaunch looks like sync never happened.
+    /// it a relaunch looks like sync never happened. Forgotten when the account changes, since it described the
+    /// previous one.
     public private(set) var lastImport: Date?
 
     /// When the last successful export finished, kept like ``lastImport``.
     public private(set) var lastExport: Date?
 
-    /// The most recent failed event, cleared by the next one that succeeds.
+    /// The most recent failed event, cleared by the next event of the same kind that succeeds.
     public private(set) var lastFailure: Failure?
 
     private var eventIssues: [Event.Kind: Issue] = [:]
 
     @ObservationIgnored private let fetchAccount: @Sendable () async -> Account
     @ObservationIgnored private let defaults: UserDefaults?
+    @ObservationIgnored let defaultsKey: String
 
-    private static let lastImportKey = "ICloudStatus.lastImport"
-    private static let lastExportKey = "ICloudStatus.lastExport"
+    private var lastImportKey: String { "\(defaultsKey).lastImport" }
+    private var lastExportKey: String { "\(defaultsKey).lastExport" }
 
     /// Creates a status that reads the account with `fetchAccount`, which is only called when `mode` is
     /// ``DataStoreManager/Mode/cloudKit``, so builds without the iCloud entitlement never touch CloudKit.
@@ -50,38 +52,52 @@ public final class ICloudStatus {
     /// - Parameters:
     ///   - mode: How the store was opened.
     ///   - defaults: Where ``lastImport`` and ``lastExport`` are kept across launches, or `nil` to keep them in memory.
+    ///   - defaultsKey: Prefixes the keys in `defaults`. Give each store its own so their timestamps stay apart.
     ///   - fetchAccount: Reads the current iCloud account.
     public init(
         mode: DataStoreManager.Mode,
         defaults: UserDefaults? = .standard,
+        defaultsKey: String = "ICloudStatus",
         fetchAccount: @escaping @Sendable () async -> Account
     ) {
         self.mode = mode
         self.defaults = defaults
+        self.defaultsKey = defaultsKey
         self.fetchAccount = fetchAccount
-        self.lastImport = defaults?.object(forKey: Self.lastImportKey) as? Date
-        self.lastExport = defaults?.object(forKey: Self.lastExportKey) as? Date
+        self.lastImport = defaults?.object(forKey: "\(defaultsKey).lastImport") as? Date
+        self.lastExport = defaults?.object(forKey: "\(defaultsKey).lastExport") as? Date
     }
 
     /// Creates a status that reads the account of the container `cloudKit` names.
     public convenience init(
         mode: DataStoreManager.Mode,
         cloudKit: DataStoreManager.Configuration.CloudKit,
-        defaults: UserDefaults? = .standard
+        defaults: UserDefaults? = .standard,
+        defaultsKey: String = "ICloudStatus"
     ) {
-        let identifier: String? = switch cloudKit {
-        case .container(let identifier): identifier
-        case .automatic, .disabled: nil
-        }
-        self.init(mode: cloudKit == .disabled ? .local : mode, defaults: defaults) {
+        let identifier = Self.containerIdentifier(cloudKit)
+        self.init(mode: cloudKit == .disabled ? .local : mode, defaults: defaults, defaultsKey: defaultsKey) {
             await Account.current(containerIdentifier: identifier)
         }
     }
 
-    /// Creates a status for the store `dataStore` opened, or `nil` until it has loaded one.
+    /// Creates a status for the store `dataStore` opened, or `nil` until it has loaded one. Its timestamps are kept
+    /// under the store file's name.
     public convenience init?(dataStore: DataStoreManager, defaults: UserDefaults? = .standard) {
         guard let mode = dataStore.mode else { return nil }
-        self.init(mode: mode, cloudKit: dataStore.configuration.cloudKit, defaults: defaults)
+        self.init(
+            mode: mode,
+            cloudKit: dataStore.configuration.cloudKit,
+            defaults: defaults,
+            defaultsKey: "ICloudStatus.\(dataStore.configuration.storeURL.lastPathComponent)"
+        )
+    }
+
+    nonisolated static func containerIdentifier(_ cloudKit: DataStoreManager.Configuration.CloudKit) -> String? {
+        switch cloudKit {
+        case .container(let identifier): identifier
+        case .automatic, .disabled: nil
+        }
     }
 
     public var state: State {
@@ -97,9 +113,12 @@ public final class ICloudStatus {
         _ = await (accountChanges, syncEvents)
     }
 
+    /// Subscribes before the first check so a change while it's in flight isn't lost. A burst of changes collapses into
+    /// one recheck.
     private func followAccount() async {
+        let changes = Self.notifications(named: .CKAccountChanged, bufferingPolicy: .bufferingNewest(1)) { _ in () }
         await refreshAccount()
-        for await _ in NotificationCenter.default.notifications(named: .CKAccountChanged).map({ _ in () }) {
+        for await _ in changes {
             await accountChanged()
         }
     }
@@ -114,10 +133,16 @@ public final class ICloudStatus {
         account = await fetchAccount()
     }
 
-    /// Errors from the previous account say nothing about the new one.
+    /// Errors and timestamps from the previous account say nothing about the new one, and neither does its status
+    /// until the recheck answers.
     func accountChanged() async {
+        account = nil
         eventIssues = [:]
         lastFailure = nil
+        lastImport = nil
+        lastExport = nil
+        defaults?.removeObject(forKey: lastImportKey)
+        defaults?.removeObject(forKey: lastExportKey)
         await refreshAccount()
     }
 
@@ -132,15 +157,20 @@ public final class ICloudStatus {
             }
             return
         }
-        eventIssues[event.kind] = nil
-        lastFailure = nil
+        // The dictionary subscript notifies observers even when the value doesn't change.
+        if eventIssues[event.kind] != nil {
+            eventIssues[event.kind] = nil
+        }
+        if lastFailure?.kind == event.kind {
+            lastFailure = nil
+        }
         switch event.kind {
         case .import:
             lastImport = endDate
-            defaults?.set(endDate, forKey: Self.lastImportKey)
+            defaults?.set(endDate, forKey: lastImportKey)
         case .export:
             lastExport = endDate
-            defaults?.set(endDate, forKey: Self.lastExportKey)
+            defaults?.set(endDate, forKey: lastExportKey)
         case .setup:
             break
         }

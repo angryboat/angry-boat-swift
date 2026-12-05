@@ -178,22 +178,35 @@ extension ICloudStatus {
 
         /// The CloudKit events of every container in the process. SwiftData mirrors through an internal
         /// `NSPersistentCloudKitContainer`, which still posts them.
+        ///
+        /// Observing starts when this is called, so an event posted before the stream is iterated is still delivered.
         public static func stream() -> AsyncStream<Event> {
-            AsyncStream { continuation in
-                nonisolated(unsafe) let observer = NotificationCenter.default.addObserver(
-                    forName: NSPersistentCloudKitContainer.eventChangedNotification,
-                    object: nil,
-                    queue: nil
-                ) { notification in
-                    guard let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
-                            as? NSPersistentCloudKitContainer.Event,
-                          let value = Event(event)
-                    else { return }
-                    continuation.yield(value)
-                }
-                continuation.onTermination = { _ in
-                    NotificationCenter.default.removeObserver(observer)
-                }
+            ICloudStatus.notifications(named: NSPersistentCloudKitContainer.eventChangedNotification) { notification in
+                let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
+                    as? NSPersistentCloudKitContainer.Event
+                return event.flatMap { Event($0) }
+            }
+        }
+    }
+
+    /// Observes `name` from the moment it's called rather than from the first iteration, so nothing posted in between
+    /// is lost.
+    nonisolated static func notifications<Element: Sendable>(
+        named name: Notification.Name,
+        bufferingPolicy: AsyncStream<Element>.Continuation.BufferingPolicy = .unbounded,
+        _ transform: @escaping @Sendable (Notification) -> Element?
+    ) -> AsyncStream<Element> {
+        AsyncStream(bufferingPolicy: bufferingPolicy) { continuation in
+            nonisolated(unsafe) let observer = NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: nil
+            ) { notification in
+                guard let element = transform(notification) else { return }
+                continuation.yield(element)
+            }
+            continuation.onTermination = { _ in
+                NotificationCenter.default.removeObserver(observer)
             }
         }
     }
