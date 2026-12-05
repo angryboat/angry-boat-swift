@@ -12,6 +12,8 @@ public import SwiftData
 ///   locked, so call ``load()`` again. The data is untouched.
 /// - ``Recovery/reset``: the store is unreadable or matches no schema in the migration plan, so call ``reset()`` to
 ///   move it into a backup beside the store and open a fresh one.
+/// - ``Recovery/updateApp``: a newer version of the app wrote the store, so ask the user to update. The data is
+///   untouched.
 ///
 /// SwiftData reports load failures as an opaque `SwiftDataError`, so the recovery is decided by probing the store
 /// file with Core Data rather than by reading the error.
@@ -27,11 +29,15 @@ public import SwiftData
 ///     WindowGroup {
 ///         switch dataStore.state {
 ///         case .unloaded:
-///             ProgressView().task { dataStore.load() }
+///             ProgressView().task { await dataStore.load() }
 ///         case .loaded(let container, _):
 ///             ContentView().modelContainer(container)
 ///         case .failed(let failure):
-///             FailureView(failure: failure, retry: { dataStore.load() }, reset: { dataStore.reset() })
+///             FailureView(
+///                 failure: failure,
+///                 retry: { Task { await dataStore.load() } },
+///                 reset: { Task { await dataStore.reset() } }
+///             )
 ///         }
 ///     }
 /// }
@@ -53,10 +59,17 @@ public final class DataStoreManager {
     /// How to recover from a store that failed to load.
     public enum Recovery : Sendable, Equatable {
         /// The failure may be temporary, so loading again with ``DataStoreManager/load()`` is safe and keeps the data.
+        ///
+        /// A migration that fails the same way on every load, such as a custom stage that throws, also gets this
+        /// recovery: the store itself is readable, so resetting it would throw away good data to work around a bug.
+        /// The log says when this is the likely cause.
         case retry
         /// The store is unreadable or matches no known schema, so ``DataStoreManager/reset()`` moves it aside for a
         /// fresh one.
         case reset
+        /// A newer version of the app wrote the store, with a schema newer than any this version knows. The data is
+        /// untouched: ask the user to update the app rather than offering ``DataStoreManager/reset()``.
+        case updateApp
     }
 
     /// Why the store failed to load, and how to recover.
@@ -84,6 +97,8 @@ public final class DataStoreManager {
     /// The configuration the next ``load()`` uses. ``reset()`` clears a ``Configuration/Simulation/failure``
     /// simulation so the fresh store can open.
     public private(set) var configuration: Configuration
+
+    @ObservationIgnored private var loading: Task<State, Never>?
 
     /// The open container, when ``state`` is ``State/loaded(_:_:)``.
     public var container: ModelContainer? {
@@ -114,12 +129,22 @@ public final class DataStoreManager {
         self.state = .failed(failure)
     }
 
-    /// Opens the store, migrating it to ``Configuration/versionedSchema``, and returns the new ``state``.
+    /// Opens the store off the main actor, migrating it to ``Configuration/versionedSchema``, and returns the new
+    /// ``state``.
     ///
-    /// Safe to call again after a ``Recovery/retry`` failure.
+    /// Safe to call again after a ``Recovery/retry`` failure. A call made while a load is in flight waits for that
+    /// load and returns its result instead of opening the store a second time.
     @discardableResult
-    public func load() -> State {
-        state = Self.open(configuration)
+    public func load() async -> State {
+        if let loading {
+            return await loading.value
+        }
+        let configuration = configuration
+        let task = Task { await Self.open(configuration) }
+        loading = task
+        let state = await task.value
+        loading = nil
+        self.state = state
         return state
     }
 
@@ -129,10 +154,18 @@ public final class DataStoreManager {
     /// Only ``Configuration/backupsKept`` backups are kept, newest first. An in-memory store has nothing to back up.
     /// When the backup fails, every file is moved back and the manager fails with a ``Recovery/reset`` recovery.
     ///
-    /// Meant for a ``Recovery/reset`` failure: a container from an earlier load must no longer be in use, since its
-    /// files are moved out from under it.
+    /// Meant for a ``Recovery/reset`` failure. Moving files out from under an open store would leave it writing into
+    /// the backup, so a reset while ``state`` is ``State/loaded(_:_:)`` is refused and logged, and one made during a
+    /// load waits for that load first. A container from an earlier load must no longer be in use.
     @discardableResult
-    public func reset() -> State {
+    public func reset() async -> State {
+        if let loading {
+            _ = await loading.value
+        }
+        if case .loaded = state {
+            DataStoreFiles.logger.fault("Refused to reset the store while it is open")
+            return state
+        }
         state = .unloaded
         if !configuration.isStoredInMemoryOnly {
             do {
@@ -146,7 +179,7 @@ public final class DataStoreManager {
         if configuration.simulation == .failure {
             configuration.simulation = nil
         }
-        return load()
+        return await load()
     }
 
     /// The backup folders ``reset()`` made beside ``Configuration/storeURL``, newest first.
@@ -154,7 +187,8 @@ public final class DataStoreManager {
         try DataStoreFiles.backupURLs(for: configuration.storeURL)
     }
 
-    private static func open(_ configuration: Configuration) -> State {
+    @concurrent
+    private nonisolated static func open(_ configuration: Configuration) async -> State {
         let logger = DataStoreFiles.logger
         switch configuration.simulation {
         case .failure:
@@ -188,7 +222,7 @@ public final class DataStoreManager {
         }
     }
 
-    private static func failed(_ error: any Error, _ configuration: Configuration) -> State {
+    private nonisolated static func failed(_ error: any Error, _ configuration: Configuration) -> State {
         let recovery: Recovery = configuration.isStoredInMemoryOnly
             ? .retry
             : DataStoreFiles.recovery(forStoreAt: configuration.storeURL, knownSchemas: configuration.knownSchemas)

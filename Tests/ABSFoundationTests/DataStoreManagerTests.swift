@@ -21,10 +21,10 @@ import ABSFoundation
     }
 
     @Test
-    func `loading a new store opens it locally`() throws {
+    func `loading a new store opens it locally`() async throws {
         let manager = DataStoreManager(configuration: configuration())
 
-        manager.load()
+        await manager.load()
 
         let container = try #require(manager.container)
         container.mainContext.insert(TestItem(name: "one"))
@@ -34,14 +34,14 @@ import ABSFoundation
     }
 
     @Test
-    func `a store that isn't a database fails with a reset that opens a fresh store`() throws {
+    func `a store that isn't a database fails with a reset that opens a fresh store`() async throws {
         try Data(repeating: 0x41, count: 8_192).write(to: storeURL)
         let manager = DataStoreManager(configuration: configuration())
 
-        manager.load()
+        await manager.load()
         #expect(manager.failure?.recovery == .reset)
 
-        manager.reset()
+        await manager.reset()
         #expect(manager.container != nil)
         #expect(try manager.backupURLs().count == 1)
     }
@@ -54,22 +54,22 @@ import ABSFoundation
     }
 
     @Test
-    func `a simulated failure resets into a working store`() throws {
+    func `a simulated failure resets into a working store`() async throws {
         let manager = DataStoreManager(configuration: configuration(simulation: .failure))
 
-        manager.load()
+        await manager.load()
         #expect(manager.failure?.recovery == .reset)
 
-        manager.reset()
+        await manager.reset()
         #expect(manager.container != nil)
         #expect(manager.configuration.simulation == nil)
     }
 
     @Test
-    func `a simulated local fallback reports it`() {
+    func `a simulated local fallback reports it`() async {
         let manager = DataStoreManager(configuration: configuration(simulation: .localFallback))
 
-        manager.load()
+        await manager.load()
 
         #expect(manager.mode == .localFallback)
     }
@@ -87,37 +87,37 @@ import ABSFoundation
     }
 
     @Test
-    func `saved data is there on the next load`() throws {
+    func `saved data is there on the next load`() async throws {
         do {
             let manager = DataStoreManager(configuration: configuration())
-            manager.load()
+            await manager.load()
             let container = try #require(manager.container)
             container.mainContext.insert(TestItem(name: "kept"))
             try container.mainContext.save()
         }
 
         let reopened = DataStoreManager(configuration: configuration())
-        reopened.load()
+        await reopened.load()
         let container = try #require(reopened.container)
 
         #expect(try container.mainContext.fetch(FetchDescriptor<TestItem>()).map(\.name) == ["kept"])
     }
 
     @Test
-    func `an in-memory store is local and leaves the store file alone`() {
+    func `an in-memory store is local and leaves the store file alone`() async {
         var configuration = configuration()
         configuration.cloudKit = .automatic
         configuration.isStoredInMemoryOnly = true
         let manager = DataStoreManager(configuration: configuration)
 
-        manager.load()
+        await manager.load()
 
         #expect(manager.mode == .local)
         #expect(!FileManager.default.fileExists(atPath: storeURL.path))
     }
 
     @Test
-    func `an older store is migrated by the migration plan`() throws {
+    func `an older store is migrated by the migration plan`() async throws {
         try makeStore(schema: Schema(versionedSchema: TestSchemaV1.self))
         let configuration = DataStoreManager.Configuration(
             versionedSchema: TestSchemaV2.self,
@@ -127,7 +127,7 @@ import ABSFoundation
         )
         let manager = DataStoreManager(configuration: configuration)
 
-        manager.load()
+        await manager.load()
 
         let container = try #require(manager.container)
         container.mainContext.insert(TestSchemaV2.TestItem(name: "new", note: "added in v2"))
@@ -147,15 +147,15 @@ import ABSFoundation
     }
 
     @Test
-    func `resetting keeps only the configured number of backups`() throws {
+    func `resetting keeps only the configured number of backups`() async throws {
         var configuration = configuration()
         configuration.backupsKept = 2
         for _ in 0..<3 {
             try Data(repeating: 0x41, count: 8_192).write(to: storeURL)
             let manager = DataStoreManager(configuration: configuration)
-            manager.load()
+            await manager.load()
             #expect(manager.failure?.recovery == .reset)
-            manager.reset()
+            await manager.reset()
             #expect(manager.container != nil)
             try FileManager.default.removeItem(at: storeURL)
         }
@@ -164,14 +164,14 @@ import ABSFoundation
     }
 
     @Test
-    func `a failed backup leaves the store in place and asks for a reset again`() throws {
+    func `a failed backup leaves the store in place and asks for a reset again`() async throws {
         try Data(repeating: 0x41, count: 8_192).write(to: storeURL)
         let directory = storeURL.deletingLastPathComponent()
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
         let manager = DataStoreManager(configuration: configuration())
 
-        manager.reset()
+        await manager.reset()
 
         #expect(manager.failure?.recovery == .reset)
         #expect(FileManager.default.fileExists(atPath: storeURL.path))
@@ -179,12 +179,12 @@ import ABSFoundation
     }
 
     @Test
-    func `resetting an in-memory store makes no backup`() throws {
+    func `resetting an in-memory store makes no backup`() async throws {
         var configuration = configuration()
         configuration.isStoredInMemoryOnly = true
         let manager = DataStoreManager(configuration: configuration)
 
-        manager.reset()
+        await manager.reset()
 
         #expect(manager.container != nil)
         #expect(try manager.backupURLs().isEmpty)
@@ -307,6 +307,114 @@ import ABSFoundation
         #expect(try DataStoreFiles.backupURLs(for: storeURL).map(\.lastPathComponent) == backups.suffix(3).reversed().map(\.lastPathComponent))
     }
 
+    @Test
+    func `a store from a newer schema asks for an app update`() throws {
+        try makeStore(schema: Schema(versionedSchema: TestSchemaV2.self))
+
+        #expect(DataStoreFiles.recovery(forStoreAt: storeURL, knownSchemas: [TestSchemaV1.self]) == .updateApp)
+    }
+
+    @Test
+    func `store versions are read from the metadata`() {
+        let metadata: [String: Any] = [NSStoreModelVersionIdentifiersKey: ["2.1.3", "unversioned"]]
+
+        #expect(DataStoreFiles.storeVersions(in: metadata) == [Schema.Version(2, 1, 3)])
+        #expect(DataStoreFiles.storeVersions(in: [:]).isEmpty)
+    }
+
+    @Test
+    func `a missing source model isn't corruption`() {
+        #expect(!DataStoreFiles.isCorruption(NSError(domain: NSCocoaErrorDomain, code: NSMigrationMissingSourceModelError)))
+    }
+
+    @Test
+    func `an unreadable store is retried and loads once readable`() async throws {
+        try makeStore(schema: Schema(versionedSchema: TestSchemaV1.self))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: storeURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: storeURL.path) }
+        let manager = DataStoreManager(configuration: configuration())
+
+        await manager.load()
+        #expect(manager.failure?.recovery == .retry)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: storeURL.path)
+        await manager.load()
+        #expect(manager.container != nil)
+    }
+
+    @Test
+    func `a migration that throws is retried, not reset`() async throws {
+        try makeStore(schema: Schema(versionedSchema: TestSchemaV1.self))
+        let configuration = DataStoreManager.Configuration(
+            versionedSchema: TestSchemaV2.self,
+            migrationPlan: ThrowingMigrationPlan.self,
+            storeURL: storeURL,
+            cloudKit: .disabled
+        )
+        let manager = DataStoreManager(configuration: configuration)
+
+        await manager.load()
+
+        #expect(manager.failure?.recovery == .retry)
+    }
+
+    @Test
+    func `resetting an open store is refused`() async throws {
+        let manager = DataStoreManager(configuration: configuration())
+        await manager.load()
+        let container = try #require(manager.container)
+
+        await manager.reset()
+
+        #expect(manager.container === container)
+        #expect(try manager.backupURLs().isEmpty)
+    }
+
+    @Test
+    func `concurrent loads share one container`() async throws {
+        let manager = DataStoreManager(configuration: configuration())
+
+        async let first = manager.load()
+        async let second = manager.load()
+        let states = await [first, second]
+
+        let containers = states.compactMap { state -> ModelContainer? in
+            guard case .loaded(let container, _) = state else { return nil }
+            return container
+        }
+        #expect(containers.count == 2)
+        #expect(containers.first === containers.last)
+    }
+
+    @Test
+    func `a failed move during backup puts the moved files back`() throws {
+        let store = Data("store".utf8)
+        let wal = Data("wal".utf8)
+        try store.write(to: storeURL)
+        try wal.write(to: URL(fileURLWithPath: storeURL.path + "-wal"))
+        let shm = URL(fileURLWithPath: storeURL.path + "-shm")
+        try FileManager.default.createDirectory(at: shm, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: shm.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shm.path) }
+
+        #expect(throws: (any Error).self) {
+            try DataStoreFiles.backUpStore(at: storeURL, keeping: 3)
+        }
+
+        #expect(try Data(contentsOf: storeURL) == store)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: storeURL.path + "-wal")) == wal)
+        #expect(try DataStoreFiles.backupURLs(for: storeURL).isEmpty)
+    }
+
+    @Test
+    func `backing up keeps at least the new backup`() throws {
+        try writeSentinelStore()
+
+        let backupURL = try #require(try DataStoreFiles.backUpStore(at: storeURL, keeping: 0))
+
+        #expect(try DataStoreFiles.backupURLs(for: storeURL).map(\.lastPathComponent) == [backupURL.lastPathComponent])
+    }
+
     @discardableResult
     private func writeSentinelStore() throws -> [(URL, Data)] {
         let files = ["", "-wal", "-shm"].map { suffix in
@@ -365,4 +473,13 @@ enum TestSchemaV2 : VersionedSchema {
 enum TestMigrationPlan : SchemaMigrationPlan {
     static var schemas: [any VersionedSchema.Type] { [TestSchemaV1.self, TestSchemaV2.self] }
     static var stages: [MigrationStage] { [.lightweight(fromVersion: TestSchemaV1.self, toVersion: TestSchemaV2.self)] }
+}
+
+enum ThrowingMigrationPlan : SchemaMigrationPlan {
+    struct MigrationFailed : Error {}
+
+    static var schemas: [any VersionedSchema.Type] { [TestSchemaV1.self, TestSchemaV2.self] }
+    static var stages: [MigrationStage] {
+        [.custom(fromVersion: TestSchemaV1.self, toVersion: TestSchemaV2.self, willMigrate: { _ in throw MigrationFailed() }, didMigrate: nil)]
+    }
 }

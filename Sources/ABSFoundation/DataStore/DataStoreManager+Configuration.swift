@@ -48,7 +48,7 @@ extension DataStoreManager {
         public var cloudKit: CloudKit
         /// Opens a fresh in-memory store on every load, with CloudKit off whatever ``cloudKit`` says.
         public var isStoredInMemoryOnly: Bool
-        /// How many backups ``DataStoreManager/reset()`` keeps beside the store.
+        /// How many backups ``DataStoreManager/reset()`` keeps beside the store. At least one is always kept.
         public var backupsKept: Int
         public var simulation: Simulation?
 

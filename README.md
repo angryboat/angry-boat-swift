@@ -39,7 +39,7 @@ enum MyEnum {
 // generates: var localizedDescription: String { ... }
 ```
 
-**DataStoreManager** — opens a SwiftData store without crashing when it won't load. If CloudKit can't open the store, it opens the same file locally. When loading fails, it tells you whether retrying is safe or the store has to be reset (moved into a timestamped backup beside it):
+**DataStoreManager** — opens a SwiftData store without crashing when it won't load. If CloudKit can't open the store, it opens the same file locally. When loading fails, it tells you whether retrying is safe, the store has to be reset (moved into a timestamped backup beside it), or a newer app version wrote it and the user should update:
 
 ```swift
 @State private var dataStore = DataStoreManager(configuration: .init(
@@ -49,9 +49,9 @@ enum MyEnum {
 ).applyingLaunchArguments())
 
 switch dataStore.state {
-case .unloaded:                 ProgressView().task { dataStore.load() }
+case .unloaded:                 ProgressView().task { await dataStore.load() }
 case .loaded(let container, _): ContentView().modelContainer(container)
-case .failed(let failure):      FailureView(failure)  // failure.recovery is .retry → load(), .reset → reset()
+case .failed(let failure):      FailureView(failure)  // failure.recovery: .retry → load(), .reset → reset(), .updateApp
 }
 ```
 

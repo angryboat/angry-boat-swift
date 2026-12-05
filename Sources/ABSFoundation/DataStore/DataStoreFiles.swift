@@ -20,9 +20,11 @@ enum DataStoreFiles {
         }
 
         let compatibleModel = knownSchemas.lazy
-            .compactMap { NSManagedObjectModel.makeManagedObjectModel(for: $0.models) }
+            .compactMap { NSManagedObjectModel.makeManagedObjectModel(for: Schema(versionedSchema: $0)) }
             .first { $0.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata) }
-        guard let compatibleModel else { return .reset }
+        guard let compatibleModel else {
+            return isWrittenByNewerSchema(metadata, knownSchemas: knownSchemas) ? .updateApp : .reset
+        }
 
         let coordinator = NSPersistentStoreCoordinator(managedObjectModel: compatibleModel)
         do {
@@ -31,6 +33,8 @@ enum DataStoreFiles {
                 NSPersistentHistoryTrackingKey: true,
             ])
             try? coordinator.remove(store)
+            let version = compatibleModel.versionIdentifiers.map { "\($0)" }.joined(separator: ", ")
+            logger.error("The store opens with schema \(version, privacy: .public) yet failed to load, so its migration is likely failing")
             return .retry
         } catch {
             return isCorruption(error) ? .reset : .retry
@@ -43,8 +47,21 @@ enum DataStoreFiles {
         NSFileReadCorruptFileError,
         NSPersistentStoreIncompatibleVersionHashError,
         NSPersistentStoreIncompatibleSchemaError,
-        NSMigrationMissingSourceModelError,
     ]
+
+    private static func isWrittenByNewerSchema(_ metadata: [String: Any], knownSchemas: [any VersionedSchema.Type]) -> Bool {
+        guard let newestKnown = knownSchemas.map({ $0.versionIdentifier }).max() else { return false }
+        return storeVersions(in: metadata).contains { $0 > newestKnown }
+    }
+
+    static func storeVersions(in metadata: [String: Any]) -> [Schema.Version] {
+        let identifiers = metadata[NSStoreModelVersionIdentifiersKey] as? [Any] ?? []
+        return identifiers.compactMap { identifier in
+            let parts = "\(identifier)".split(separator: ".").compactMap { Int($0) }
+            guard parts.count == 3 else { return nil }
+            return Schema.Version(parts[0], parts[1], parts[2])
+        }
+    }
 
     static func isCorruption(_ error: any Error) -> Bool {
         let nsError = error as NSError
@@ -60,7 +77,8 @@ enum DataStoreFiles {
         return nsError.underlyingErrors.contains(where: isCorruption)
     }
 
-    /// Rolls moves back on failure so a stale WAL never ends up beside a fresh store.
+    /// Rolls moves back on failure so a stale WAL never ends up beside a fresh store. Always keeps at least the new
+    /// backup, whatever `kept` says.
     @discardableResult
     static func backUpStore(at storeURL: URL, date: Date = .now, keeping kept: Int) throws -> URL? {
         let fileManager = FileManager.default
@@ -84,17 +102,25 @@ enum DataStoreFiles {
                 moved.append((file, destination))
             }
         } catch {
+            var stranded = false
             for (from, to) in moved.reversed() {
-                try? fileManager.moveItem(at: to, to: from)
+                do {
+                    try fileManager.moveItem(at: to, to: from)
+                } catch {
+                    stranded = true
+                    logger.fault("Moving \(to.lastPathComponent, privacy: .public) back failed, so it is left in \(backupURL.lastPathComponent, privacy: .public): \(error.localizedDescription)")
+                }
             }
-            try? fileManager.removeItem(at: backupURL)
+            if !stranded {
+                try? fileManager.removeItem(at: backupURL)
+            }
             throw error
         }
 
         logger.notice("Backed up the store to \(backupURL.lastPathComponent, privacy: .public)")
 
         do {
-            for backup in try backupURLs(for: storeURL).dropFirst(kept) {
+            for backup in try backupURLs(for: storeURL).dropFirst(max(kept, 1)) {
                 try fileManager.removeItem(at: backup)
             }
         } catch {
