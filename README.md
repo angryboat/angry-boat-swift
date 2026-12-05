@@ -39,6 +39,24 @@ enum MyEnum {
 // generates: var localizedDescription: String { ... }
 ```
 
+**DataStoreManager** — opens a SwiftData store without crashing when it won't load. If CloudKit can't open the store, it opens the same file locally. When loading fails, it tells you whether retrying is safe, the store has to be reset (moved into a timestamped backup beside it), or a newer app version wrote it and the user should update:
+
+```swift
+@State private var dataStore = DataStoreManager(configuration: .init(
+    versionedSchema: SchemaV2.self,
+    migrationPlan: MigrationPlan.self,
+    storeURL: .documentsDirectory.appending(path: "app.sqlite")
+).applyingLaunchArguments())
+
+switch dataStore.state {
+case .unloaded:                 ProgressView().task { await dataStore.load() }
+case .loaded(let container, _): ContentView().modelContainer(container)
+case .failed(let failure):      FailureView(failure)  // failure.recovery: .retry → load(), .reset → reset(), .updateApp
+}
+```
+
+Launch arguments: `--in-memory-database`, `--disable-cloudkit`, plus `--simulate-store-failure` and `--simulate-local-fallback` for UI tests.
+
 **Other utilities:** `Keychain` (actor-based secure storage), `Debouncer` (`@Observable` rate limiter), `VersionNumber` (semantic version parsing/comparison), `PushController` (UserNotifications wrapper), web authentication session helpers.
 
 ---
