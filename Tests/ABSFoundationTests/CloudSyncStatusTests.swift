@@ -8,9 +8,9 @@ import Testing
 import ABSFoundation
 
 @MainActor
-@Suite struct `iCloud Status` {
+@Suite struct `Cloud Sync Status` {
     private func withDefaults(_ body: @MainActor (UserDefaults) async throws -> Void) async throws {
-        let name = "ICloudStatusTests-\(UUID().uuidString)"
+        let name = "CloudSyncStatusTests-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         try await body(defaults)
@@ -18,15 +18,15 @@ import ABSFoundation
 
     private func status(
         mode: DataStoreManager.Mode = .cloudKit,
-        account: ICloudStatus.Account = .available,
+        account: CloudSyncStatus.Account = .available,
         defaults: UserDefaults? = nil,
-        defaultsKey: String = "ICloudStatus"
-    ) -> ICloudStatus {
-        ICloudStatus(mode: mode, defaults: defaults, defaultsKey: defaultsKey) { account }
+        defaultsKey: String = "CloudSyncStatus"
+    ) -> CloudSyncStatus {
+        CloudSyncStatus(mode: mode, defaults: defaults, defaultsKey: defaultsKey) { account }
     }
 
     @Test(arguments: [
-        (DataStoreManager.Mode.local, ICloudStatus.Account?.some(.available), ICloudStatus.State.notSyncing(.disabled)),
+        (DataStoreManager.Mode.local, CloudSyncStatus.Account?.some(.available), CloudSyncStatus.State.notSyncing(.disabled)),
         (.localFallback, .available, .notSyncing(.localFallback)),
         (.cloudKit, nil, .checking),
         (.cloudKit, .available, .syncing),
@@ -35,38 +35,38 @@ import ABSFoundation
         (.cloudKit, .temporarilyUnavailable, .notSyncing(.accountNeedsAttention)),
         (.cloudKit, .couldNotDetermine, .unknown),
     ])
-    func `state follows the mode then the account`(mode: DataStoreManager.Mode, account: ICloudStatus.Account?, expected: ICloudStatus.State) {
-        #expect(ICloudStatus.State(mode: mode, account: account, eventIssue: nil) == expected)
+    func `state follows the mode then the account`(mode: DataStoreManager.Mode, account: CloudSyncStatus.Account?, expected: CloudSyncStatus.State) {
+        #expect(CloudSyncStatus.State(mode: mode, account: account, eventIssue: nil) == expected)
     }
 
     @Test
     func `an event issue explains an account that is available or undetermined`() {
-        #expect(ICloudStatus.State(mode: .cloudKit, account: .available, eventIssue: .quotaExceeded) == .notSyncing(.quotaExceeded))
-        #expect(ICloudStatus.State(mode: .cloudKit, account: .couldNotDetermine, eventIssue: .quotaExceeded) == .notSyncing(.quotaExceeded))
-        #expect(ICloudStatus.State(mode: .cloudKit, account: .noAccount, eventIssue: .quotaExceeded) == .notSyncing(.noAccount))
+        #expect(CloudSyncStatus.State(mode: .cloudKit, account: .available, eventIssue: .quotaExceeded) == .notSyncing(.quotaExceeded))
+        #expect(CloudSyncStatus.State(mode: .cloudKit, account: .couldNotDetermine, eventIssue: .quotaExceeded) == .notSyncing(.quotaExceeded))
+        #expect(CloudSyncStatus.State(mode: .cloudKit, account: .noAccount, eventIssue: .quotaExceeded) == .notSyncing(.noAccount))
     }
 
     @Test(arguments: [
-        (CKAccountStatus.available, ICloudStatus.Account.available),
+        (CKAccountStatus.available, CloudSyncStatus.Account.available),
         (.noAccount, .noAccount),
         (.restricted, .restricted),
         (.temporarilyUnavailable, .temporarilyUnavailable),
         (.couldNotDetermine, .couldNotDetermine),
     ])
-    func `account mirrors the cloudkit status`(status: CKAccountStatus, expected: ICloudStatus.Account) {
-        #expect(ICloudStatus.Account(status) == expected)
+    func `account mirrors the cloudkit status`(status: CKAccountStatus, expected: CloudSyncStatus.Account) {
+        #expect(CloudSyncStatus.Account(status) == expected)
     }
 
     @Test(arguments: [
-        (CKError.Code.quotaExceeded, ICloudStatus.Issue?.some(.quotaExceeded)),
+        (CKError.Code.quotaExceeded, CloudSyncStatus.Issue?.some(.quotaExceeded)),
         (.notAuthenticated, .noAccount),
         (.accountTemporarilyUnavailable, .accountNeedsAttention),
         (.managedAccountRestricted, .restricted),
         (.networkUnavailable, nil),
     ])
-    func `cloudkit errors map to issues the user can act on`(code: CKError.Code, expected: ICloudStatus.Issue?) {
+    func `cloudkit errors map to issues the user can act on`(code: CKError.Code, expected: CloudSyncStatus.Issue?) {
         let error = NSError(domain: CKError.errorDomain, code: code.rawValue)
-        #expect(ICloudStatus.Issue(cloudKitError: error) == expected)
+        #expect(CloudSyncStatus.Issue(cloudKitError: error) == expected)
     }
 
     @Test
@@ -77,26 +77,26 @@ import ABSFoundation
                 "b": NSError(domain: CKError.errorDomain, code: CKError.Code.notAuthenticated.rawValue),
             ] as [AnyHashable: any Error],
         ])
-        #expect(ICloudStatus.Issue(cloudKitError: error) == .noAccount)
+        #expect(CloudSyncStatus.Issue(cloudKitError: error) == .noAccount)
     }
 
     @Test
     func `an issue wrapped as an underlying error is found`() {
         let underlying = NSError(domain: CKError.errorDomain, code: CKError.Code.quotaExceeded.rawValue)
         let error = NSError(domain: "CoreData", code: 1, userInfo: [NSUnderlyingErrorKey: underlying])
-        #expect(ICloudStatus.Issue(cloudKitError: error) == .quotaExceeded)
+        #expect(CloudSyncStatus.Issue(cloudKitError: error) == .quotaExceeded)
     }
 
     @Test
     func `only a named container gives an identifier`() {
-        #expect(ICloudStatus.containerIdentifier(.container("iCloud.com.example")) == "iCloud.com.example")
-        #expect(ICloudStatus.containerIdentifier(.automatic) == nil)
-        #expect(ICloudStatus.containerIdentifier(.disabled) == nil)
+        #expect(CloudSyncStatus.containerIdentifier(.container("iCloud.com.example")) == "iCloud.com.example")
+        #expect(CloudSyncStatus.containerIdentifier(.automatic) == nil)
+        #expect(CloudSyncStatus.containerIdentifier(.disabled) == nil)
     }
 
     @Test
     func `cloudkit disabled by configuration overrides the mode`() {
-        let status = ICloudStatus(mode: .cloudKit, cloudKit: .disabled, defaults: nil)
+        let status = CloudSyncStatus(mode: .cloudKit, cloudKit: .disabled, defaults: nil)
         #expect(status.state == .notSyncing(.disabled))
     }
 
@@ -213,7 +213,7 @@ import ABSFoundation
     @Test
     func `an account change reads as checking until the recheck answers`() async {
         let probe = StateProbe()
-        let status = ICloudStatus(mode: .cloudKit, defaults: nil) {
+        let status = CloudSyncStatus(mode: .cloudKit, defaults: nil) {
             await probe.capture()
             return .available
         }
@@ -231,7 +231,7 @@ import ABSFoundation
     func `an account change during the first check is rechecked`() async {
         let checks = Counter()
         let (checked, continuation) = AsyncStream<Int>.makeStream()
-        let status = ICloudStatus(mode: .cloudKit, defaults: nil) {
+        let status = CloudSyncStatus(mode: .cloudKit, defaults: nil) {
             let count = checks.increment()
             if count == 1 {
                 NotificationCenter.default.post(name: .CKAccountChanged, object: nil)
@@ -254,7 +254,7 @@ import ABSFoundation
     func `following sync events records each one`() async {
         let status = status()
         let importedAt = Date(timeIntervalSince1970: 4_000)
-        let events = AsyncStream<ICloudStatus.Event> { continuation in
+        let events = AsyncStream<CloudSyncStatus.Event> { continuation in
             continuation.yield(.init(kind: .import, endDate: importedAt, succeeded: true))
             continuation.finish()
         }
@@ -266,7 +266,7 @@ import ABSFoundation
 
     @Test(arguments: [DataStoreManager.Mode.local, .localFallback])
     func `observing a store without cloudkit never checks the account`(mode: DataStoreManager.Mode) async {
-        let status = ICloudStatus(mode: mode, defaults: nil) {
+        let status = CloudSyncStatus(mode: mode, defaults: nil) {
             Issue.record("checked the account")
             return .available
         }
@@ -278,7 +278,7 @@ import ABSFoundation
 
     @Test
     func `a data store with cloudkit disabled reports disabled`() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ICloudStatusTests-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CloudSyncStatusTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let manager = DataStoreManager(configuration: .init(
@@ -286,18 +286,18 @@ import ABSFoundation
             storeURL: directory.appendingPathComponent("Test.sqlite"),
             cloudKit: .disabled
         ))
-        #expect(ICloudStatus(dataStore: manager, defaults: nil) == nil)
+        #expect(CloudSyncStatus(dataStore: manager, defaults: nil) == nil)
 
         await manager.load()
 
-        let status = try #require(ICloudStatus(dataStore: manager, defaults: nil))
+        let status = try #require(CloudSyncStatus(dataStore: manager, defaults: nil))
         #expect(status.state == .notSyncing(.disabled))
-        #expect(status.defaultsKey == "ICloudStatus.Test.sqlite")
+        #expect(status.defaultsKey == "CloudSyncStatus.Test.sqlite")
     }
 }
 
-@Suite struct `iCloud Initial Import` {
-    private static func stream(_ events: [ICloudStatus.Event], finish: Bool = true) -> AsyncStream<ICloudStatus.Event> {
+@Suite struct `Cloud Sync Initial Import` {
+    private static func stream(_ events: [CloudSyncStatus.Event], finish: Bool = true) -> AsyncStream<CloudSyncStatus.Event> {
         AsyncStream { continuation in
             events.forEach { continuation.yield($0) }
             if finish { continuation.finish() }
@@ -306,7 +306,7 @@ import ABSFoundation
 
     @Test
     func `a successful import ignores failures and other kinds before it`() async {
-        let result = await ICloudStatus.waitForInitialImport(fetchAccount: { .available }, events: Self.stream([
+        let result = await CloudSyncStatus.waitForInitialImport(fetchAccount: { .available }, events: Self.stream([
             .init(kind: .export, endDate: .now, succeeded: true),
             .init(kind: .import, endDate: nil, succeeded: false),
             .init(kind: .import, endDate: .now, succeeded: false),
@@ -316,25 +316,25 @@ import ABSFoundation
     }
 
     @Test(arguments: [
-        ICloudStatus.Event(kind: .export, endDate: .now, succeeded: true),
+        CloudSyncStatus.Event(kind: .export, endDate: .now, succeeded: true),
         .init(kind: .setup, endDate: .now, succeeded: true),
         .init(kind: .import, endDate: nil, succeeded: true),
         .init(kind: .import, endDate: .now, succeeded: false),
     ])
-    func `only a finished successful import counts`(event: ICloudStatus.Event) async {
-        let result = await ICloudStatus.waitForInitialImport(fetchAccount: { .available }, events: Self.stream([event]))
+    func `only a finished successful import counts`(event: CloudSyncStatus.Event) async {
+        let result = await CloudSyncStatus.waitForInitialImport(fetchAccount: { .available }, events: Self.stream([event]))
         #expect(result == .timedOut)
     }
 
-    @Test(arguments: [ICloudStatus.Account.noAccount, .restricted])
-    func `an account that can never sync stops waiting`(account: ICloudStatus.Account) async {
-        let result = await ICloudStatus.waitForInitialImport(fetchAccount: { account }, events: Self.stream([], finish: false))
+    @Test(arguments: [CloudSyncStatus.Account.noAccount, .restricted])
+    func `an account that can never sync stops waiting`(account: CloudSyncStatus.Account) async {
+        let result = await CloudSyncStatus.waitForInitialImport(fetchAccount: { account }, events: Self.stream([], finish: false))
         #expect(result == .noAccount)
     }
 
-    @Test(arguments: [ICloudStatus.Account.available, .temporarilyUnavailable, .couldNotDetermine])
-    func `an account that may still sync counts an import`(account: ICloudStatus.Account) async {
-        let result = await ICloudStatus.waitForInitialImport(fetchAccount: { account }, events: Self.stream([
+    @Test(arguments: [CloudSyncStatus.Account.available, .temporarilyUnavailable, .couldNotDetermine])
+    func `an account that may still sync counts an import`(account: CloudSyncStatus.Account) async {
+        let result = await CloudSyncStatus.waitForInitialImport(fetchAccount: { account }, events: Self.stream([
             .init(kind: .import, endDate: .now, succeeded: true),
         ]))
         #expect(result == .imported)
@@ -342,14 +342,14 @@ import ABSFoundation
 
     @Test
     func `silence times out`() async {
-        let result = await ICloudStatus.waitForInitialImport(timeout: .milliseconds(50), fetchAccount: { .available }, events: Self.stream([], finish: false))
+        let result = await CloudSyncStatus.waitForInitialImport(timeout: .milliseconds(50), fetchAccount: { .available }, events: Self.stream([], finish: false))
         #expect(result == .timedOut)
     }
 
     @Test(.timeLimit(.minutes(1)))
     func `the timeout holds while the account check hangs`() async {
         let gate = Gate()
-        let result = await ICloudStatus.waitForInitialImport(
+        let result = await CloudSyncStatus.waitForInitialImport(
             timeout: .milliseconds(50),
             fetchAccount: {
                 await gate.wait()
@@ -364,8 +364,8 @@ import ABSFoundation
 
 @MainActor
 private final class StateProbe {
-    var status: ICloudStatus?
-    private(set) var seen: [ICloudStatus.State] = []
+    var status: CloudSyncStatus?
+    private(set) var seen: [CloudSyncStatus.State] = []
 
     func capture() {
         if let status {

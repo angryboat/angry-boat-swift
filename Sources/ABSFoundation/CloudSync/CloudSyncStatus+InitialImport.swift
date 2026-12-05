@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 
-extension ICloudStatus {
+extension CloudSyncStatus {
     /// How waiting for the first CloudKit import ended.
     public enum InitialImport : Sendable, Equatable {
         /// An import finished successfully: the one case where an empty store really means an empty account.
@@ -24,9 +24,9 @@ extension ICloudStatus {
     /// finishes during the load isn't missed:
     ///
     /// ```swift
-    /// let events = ICloudStatus.Event.stream()
+    /// let events = CloudSyncStatus.Event.stream()
     /// await dataStore.load()
-    /// let initialImport = await ICloudStatus.waitForInitialImport(fetchAccount: fetch, events: events)
+    /// let initialImport = await CloudSyncStatus.waitForInitialImport(fetchAccount: fetch, events: events)
     /// ```
     ///
     /// - Parameters:
@@ -80,16 +80,16 @@ extension ICloudStatus {
 /// Hands back the first result resolved, without waiting for whatever produces the others to finish.
 private final class FirstOutcome : Sendable {
     private enum State {
-        case waiting(CheckedContinuation<ICloudStatus.InitialImport, Never>?)
-        case resolved(ICloudStatus.InitialImport)
+        case waiting(CheckedContinuation<CloudSyncStatus.InitialImport, Never>?)
+        case resolved(CloudSyncStatus.InitialImport)
     }
 
     private let state = Mutex(State.waiting(nil))
 
-    var value: ICloudStatus.InitialImport {
+    var value: CloudSyncStatus.InitialImport {
         get async {
             await withCheckedContinuation { continuation in
-                let resolved: ICloudStatus.InitialImport? = state.withLock { state in
+                let resolved: CloudSyncStatus.InitialImport? = state.withLock { state in
                     switch state {
                     case .waiting:
                         state = .waiting(continuation)
@@ -105,8 +105,8 @@ private final class FirstOutcome : Sendable {
         }
     }
 
-    func resolve(_ result: ICloudStatus.InitialImport) {
-        let continuation = state.withLock { state -> CheckedContinuation<ICloudStatus.InitialImport, Never>? in
+    func resolve(_ result: CloudSyncStatus.InitialImport) {
+        let continuation = state.withLock { state -> CheckedContinuation<CloudSyncStatus.InitialImport, Never>? in
             guard case .waiting(let continuation) = state else { return nil }
             state = .resolved(result)
             return continuation

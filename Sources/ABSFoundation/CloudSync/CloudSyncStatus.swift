@@ -11,15 +11,15 @@ public import Observation
 /// case .loaded(let container, _):
 ///     ContentView()
 ///         .modelContainer(container)
-///         .environment(iCloudStatus)
-///         .task { await iCloudStatus.observe() }
+///         .environment(cloudSyncStatus)
+///         .task { await cloudSyncStatus.observe() }
 /// ```
 ///
 /// ``state`` says what, if anything, keeps the store from syncing. ``lastImport``, ``lastExport`` and ``lastFailure``
 /// describe the sync activity itself, for a settings screen.
 @MainActor
 @Observable
-public final class ICloudStatus {
+public final class CloudSyncStatus {
     public let mode: DataStoreManager.Mode
 
     /// The iCloud account, or `nil` until the first check answers and again while an account change is rechecked.
@@ -57,7 +57,7 @@ public final class ICloudStatus {
     public init(
         mode: DataStoreManager.Mode,
         defaults: UserDefaults? = .standard,
-        defaultsKey: String = "ICloudStatus",
+        defaultsKey: String = "CloudSyncStatus",
         fetchAccount: @escaping @Sendable () async -> Account
     ) {
         self.mode = mode
@@ -73,7 +73,7 @@ public final class ICloudStatus {
         mode: DataStoreManager.Mode,
         cloudKit: DataStoreManager.Configuration.CloudKit,
         defaults: UserDefaults? = .standard,
-        defaultsKey: String = "ICloudStatus"
+        defaultsKey: String = "CloudSyncStatus"
     ) {
         let identifier = Self.containerIdentifier(cloudKit)
         self.init(mode: cloudKit == .disabled ? .local : mode, defaults: defaults, defaultsKey: defaultsKey) {
@@ -89,7 +89,7 @@ public final class ICloudStatus {
             mode: mode,
             cloudKit: dataStore.configuration.cloudKit,
             defaults: defaults,
-            defaultsKey: "ICloudStatus.\(dataStore.configuration.storeURL.lastPathComponent)"
+            defaultsKey: "CloudSyncStatus.\(dataStore.configuration.storeURL.lastPathComponent)"
         )
     }
 
@@ -178,7 +178,7 @@ public final class ICloudStatus {
 }
 
 #if DEBUG
-extension ICloudStatus {
+extension CloudSyncStatus {
     /// Builds a status frozen in an arbitrary state, for previews.
     public static func fixture(
         mode: DataStoreManager.Mode = .cloudKit,
@@ -187,8 +187,8 @@ extension ICloudStatus {
         lastImport: Date? = nil,
         lastExport: Date? = nil,
         lastFailure: Failure? = nil
-    ) -> ICloudStatus {
-        let status = ICloudStatus(mode: mode, defaults: nil) { account ?? .couldNotDetermine }
+    ) -> CloudSyncStatus {
+        let status = CloudSyncStatus(mode: mode, defaults: nil) { account ?? .couldNotDetermine }
         status.account = account
         status.eventIssues = eventIssue.map { [.export: $0] } ?? [:]
         status.lastImport = lastImport

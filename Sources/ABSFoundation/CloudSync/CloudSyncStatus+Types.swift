@@ -3,9 +3,9 @@ public import CoreData
 public import Foundation
 import OSLog
 
-private let logger = Logger(subsystem: "ABSFoundation", category: "ICloudStatus")
+private let logger = Logger(subsystem: "ABSFoundation", category: "CloudSyncStatus")
 
-extension ICloudStatus {
+extension CloudSyncStatus {
     /// The iCloud account state, mirroring `CKAccountStatus` so tests can build one without CloudKit.
     public enum Account : Sendable, Equatable {
         case available
@@ -181,7 +181,7 @@ extension ICloudStatus {
         ///
         /// Observing starts when this is called, so an event posted before the stream is iterated is still delivered.
         public static func stream() -> AsyncStream<Event> {
-            ICloudStatus.notifications(named: NSPersistentCloudKitContainer.eventChangedNotification) { notification in
+            CloudSyncStatus.notifications(named: NSPersistentCloudKitContainer.eventChangedNotification) { notification in
                 let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
                     as? NSPersistentCloudKitContainer.Event
                 return event.flatMap { Event($0) }
