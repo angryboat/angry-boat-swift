@@ -323,6 +323,52 @@ import ABSFoundation
     }
 
     @Test
+    func `store versions are read from a set too`() {
+        let metadata: [String: Any] = [NSStoreModelVersionIdentifiersKey: NSSet(array: ["3.0.0"])]
+
+        #expect(DataStoreFiles.storeVersions(in: metadata) == [Schema.Version(3, 0, 0)])
+    }
+
+    @Test
+    func `loading an open store keeps its container`() async throws {
+        let manager = DataStoreManager(configuration: configuration())
+        await manager.load()
+        let container = try #require(manager.container)
+
+        await manager.load()
+
+        #expect(manager.container === container)
+    }
+
+    @Test
+    func `a reset made during a load is refused once the store opens`() async throws {
+        let manager = DataStoreManager(configuration: configuration())
+        let loading = Task { await manager.load() }
+        await Task.yield()
+
+        await manager.reset()
+
+        guard case .loaded(let container, _) = await loading.value else {
+            Issue.record("Expected the load to open the store")
+            return
+        }
+        #expect(manager.container === container)
+        #expect(try manager.backupURLs().isEmpty)
+    }
+
+    @Test
+    func `backups made in the same millisecond get distinct folders in order`() throws {
+        let date = Date(timeIntervalSince1970: 1_790_000_000)
+        try writeSentinelStore()
+        let first = try #require(try DataStoreFiles.backUpStore(at: storeURL, date: date, keeping: 3))
+        try writeSentinelStore()
+        let second = try #require(try DataStoreFiles.backUpStore(at: storeURL, date: date, keeping: 3))
+
+        #expect(first != second)
+        #expect(try DataStoreFiles.backupURLs(for: storeURL).map(\.lastPathComponent) == [second, first].map(\.lastPathComponent))
+    }
+
+    @Test
     func `a missing source model isn't corruption`() {
         #expect(!DataStoreFiles.isCorruption(NSError(domain: NSCocoaErrorDomain, code: NSMigrationMissingSourceModelError)))
     }

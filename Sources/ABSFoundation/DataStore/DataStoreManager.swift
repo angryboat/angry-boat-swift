@@ -50,7 +50,7 @@ public final class DataStoreManager {
         /// Opened with CloudKit sync, which runs whenever the iCloud account allows it.
         case cloudKit
         /// The CloudKit-backed store failed to open, so the same file was opened without CloudKit. Changes stay in its
-        /// persistent history for CloudKit to export once a later load opens it with CloudKit again.
+        /// persistent history for CloudKit to export once a later launch opens it with CloudKit again.
         case localFallback
         /// CloudKit is off by configuration: ``Configuration/CloudKit/disabled`` or an in-memory store.
         case local
@@ -133,19 +133,26 @@ public final class DataStoreManager {
     /// ``state``.
     ///
     /// Safe to call again after a ``Recovery/retry`` failure. A call made while a load is in flight waits for that
-    /// load and returns its result instead of opening the store a second time.
+    /// load and returns its result. Once the store is loaded, this returns the current ``state`` without opening it
+    /// again: a second container on the same store would compete with the first, so moving from
+    /// ``Mode/localFallback`` back to CloudKit takes a relaunch.
     @discardableResult
     public func load() async -> State {
+        if case .loaded = state {
+            return state
+        }
         if let loading {
             return await loading.value
         }
         let configuration = configuration
-        let task = Task { await Self.open(configuration) }
+        let task = Task {
+            let state = await Self.open(configuration)
+            self.state = state
+            loading = nil
+            return state
+        }
         loading = task
-        let state = await task.value
-        loading = nil
-        self.state = state
-        return state
+        return await task.value
     }
 
     /// Moves the store and its WAL/SHM files into a timestamped backup beside it, then opens a fresh store and

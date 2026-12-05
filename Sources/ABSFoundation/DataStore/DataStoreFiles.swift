@@ -55,7 +55,11 @@ enum DataStoreFiles {
     }
 
     static func storeVersions(in metadata: [String: Any]) -> [Schema.Version] {
-        let identifiers = metadata[NSStoreModelVersionIdentifiersKey] as? [Any] ?? []
+        let identifiers: [Any] = switch metadata[NSStoreModelVersionIdentifiersKey] {
+        case let array as [Any]: array
+        case let set as Set<AnyHashable>: Array(set)
+        default: []
+        }
         return identifiers.compactMap { identifier in
             let parts = "\(identifier)".split(separator: ".").compactMap { Int($0) }
             guard parts.count == 3 else { return nil }
@@ -91,8 +95,7 @@ enum DataStoreFiles {
                 .time(includingFractionalSeconds: true).timeSeparator(.omitted)
                 .timeZone(separator: .omitted)
         )
-        let backupURL = URL(fileURLWithPath: storeURL.path + backupInfix + stamp)
-        try fileManager.createDirectory(at: backupURL, withIntermediateDirectories: false)
+        let backupURL = try makeBackupDirectory(named: storeURL.path + backupInfix + stamp)
 
         var moved: [(from: URL, to: URL)] = []
         do {
@@ -128,6 +131,21 @@ enum DataStoreFiles {
         }
 
         return backupURL
+    }
+
+    /// A numeric suffix sorts after the bare name, so backups made in the same millisecond keep their order.
+    private static func makeBackupDirectory(named name: String) throws -> URL {
+        var candidate = URL(fileURLWithPath: name)
+        var attempt = 1
+        while true {
+            do {
+                try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: false)
+                return candidate
+            } catch CocoaError.fileWriteFileExists {
+                attempt += 1
+                candidate = URL(fileURLWithPath: "\(name)-\(attempt)")
+            }
+        }
     }
 
     static func backupURLs(for storeURL: URL) throws -> [URL] {
