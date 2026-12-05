@@ -133,7 +133,8 @@ enum DataStoreFiles {
         return backupURL
     }
 
-    /// A numeric suffix sorts after the bare name, so backups made in the same millisecond keep their order.
+    /// A fixed-width numeric suffix sorts after the bare name and in numeric order, so backups made in the same
+    /// millisecond keep their order.
     private static func makeBackupDirectory(named name: String) throws -> URL {
         var candidate = URL(fileURLWithPath: name)
         var attempt = 1
@@ -143,7 +144,7 @@ enum DataStoreFiles {
                 return candidate
             } catch CocoaError.fileWriteFileExists {
                 attempt += 1
-                candidate = URL(fileURLWithPath: "\(name)-\(attempt)")
+                candidate = URL(fileURLWithPath: name + String(format: "-%04d", attempt))
             }
         }
     }

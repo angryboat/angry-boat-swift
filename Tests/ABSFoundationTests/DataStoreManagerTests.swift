@@ -323,6 +323,32 @@ import ABSFoundation
     }
 
     @Test
+    func `a newer store with the same shape opens, so its probe stays a retry`() async throws {
+        try makeStore(schema: Schema(versionedSchema: TestSchemaV3.self))
+        let configuration = DataStoreManager.Configuration(
+            versionedSchema: TestSchemaV2.self,
+            migrationPlan: TestMigrationPlan.self,
+            storeURL: storeURL,
+            cloudKit: .disabled
+        )
+
+        #expect(await DataStoreManager(configuration: configuration).load().isLoaded)
+        #expect(DataStoreFiles.recovery(forStoreAt: storeURL, knownSchemas: configuration.knownSchemas) == .retry)
+    }
+
+    @Test
+    func `collision suffixes sort in order past nine`() throws {
+        let date = Date(timeIntervalSince1970: 1_790_000_000)
+        var backups: [URL] = []
+        for _ in 0..<11 {
+            try writeSentinelStore()
+            backups.append(try #require(try DataStoreFiles.backUpStore(at: storeURL, date: date, keeping: 20)))
+        }
+
+        #expect(try DataStoreFiles.backupURLs(for: storeURL).map(\.lastPathComponent) == backups.reversed().map(\.lastPathComponent))
+    }
+
+    @Test
     func `store versions are read from a set too`() {
         let metadata: [String: Any] = [NSStoreModelVersionIdentifiersKey: NSSet(array: ["3.0.0"])]
 
@@ -528,4 +554,16 @@ enum ThrowingMigrationPlan : SchemaMigrationPlan {
     static var stages: [MigrationStage] {
         [.custom(fromVersion: TestSchemaV1.self, toVersion: TestSchemaV2.self, willMigrate: { _ in throw MigrationFailed() }, didMigrate: nil)]
     }
+}
+
+extension DataStoreManager.State {
+    var isLoaded: Bool {
+        guard case .loaded = self else { return false }
+        return true
+    }
+}
+
+enum TestSchemaV3 : VersionedSchema {
+    static let versionIdentifier = Schema.Version(3, 0, 0)
+    static var models: [any PersistentModel.Type] { [TestSchemaV2.TestItem.self] }
 }
