@@ -24,7 +24,7 @@ extension CloudSyncStatus {
     /// finishes during the load isn't missed:
     ///
     /// ```swift
-    /// let events = CloudSyncStatus.Event.stream()
+    /// let events = CloudSyncStatus.Event.stream(storeURL: dataStore.configuration.storeURL)
     /// await dataStore.load()
     /// let initialImport = await CloudSyncStatus.waitForInitialImport(fetchAccount: fetch, events: events)
     /// ```
@@ -32,7 +32,8 @@ extension CloudSyncStatus {
     /// - Parameters:
     ///   - timeout: How long to wait before giving up.
     ///   - fetchAccount: Reads the current iCloud account, such as ``Account/current(containerIdentifier:)``.
-    ///   - events: The sync events to watch.
+    ///   - events: The sync events to watch. Scope them to the store with ``Event/stream(storeURL:)`` when the app
+    ///     has more than one, or another store's import ends the wait.
     nonisolated public static func waitForInitialImport(
         timeout: Duration = .seconds(30),
         fetchAccount: @escaping @Sendable () async -> Account,

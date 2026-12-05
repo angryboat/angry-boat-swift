@@ -292,7 +292,99 @@ import ABSFoundation
 
         let status = try #require(CloudSyncStatus(dataStore: manager, defaults: nil))
         #expect(status.state == .notSyncing(.disabled))
-        #expect(status.defaultsKey == "CloudSyncStatus.Test.sqlite")
+        #expect(status.defaultsKey == CloudSyncStatus.defaultsKey(forStoreAt: directory.appendingPathComponent("Test.sqlite")))
+    }
+
+    @Test
+    func `stores with the same file name in different folders get their own keys`() {
+        let first = CloudSyncStatus.defaultsKey(forStoreAt: URL(filePath: "/tmp/a/Test.sqlite"))
+        let second = CloudSyncStatus.defaultsKey(forStoreAt: URL(filePath: "/tmp/b/Test.sqlite"))
+        #expect(first != second)
+    }
+
+    @Test
+    func `a store key survives the home directory moving`() {
+        let before = CloudSyncStatus.defaultsKey(
+            forStoreAt: URL(filePath: "/Containers/A/Library/Application Support/app.store"),
+            home: URL(filePath: "/Containers/A")
+        )
+        let after = CloudSyncStatus.defaultsKey(
+            forStoreAt: URL(filePath: "/Containers/B/Library/Application Support/app.store"),
+            home: URL(filePath: "/Containers/B")
+        )
+        #expect(before == "CloudSyncStatus.Library/Application Support/app.store")
+        #expect(before == after)
+    }
+
+    @Test
+    func `a different user at launch forgets the previous user's timestamps`() async throws {
+        try await withDefaults { defaults in
+            let first = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { "alice" }) { .available }
+            await first.refreshAccount()
+            first.record(.init(kind: .import, endDate: .now, succeeded: true))
+
+            let relaunched = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { "bob" }) { .available }
+            #expect(relaunched.lastImport != nil)
+            await relaunched.refreshAccount()
+
+            #expect(relaunched.lastImport == nil)
+            #expect(self.status(defaults: defaults).lastImport == nil)
+        }
+    }
+
+    @Test
+    func `the same user at launch keeps the timestamps`() async throws {
+        try await withDefaults { defaults in
+            let first = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { "alice" }) { .available }
+            await first.refreshAccount()
+            first.record(.init(kind: .import, endDate: .now, succeeded: true))
+
+            let relaunched = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { "alice" }) { .available }
+            await relaunched.refreshAccount()
+
+            #expect(relaunched.lastImport != nil)
+        }
+    }
+
+    @Test
+    func `an unknown user keeps the timestamps`() async throws {
+        try await withDefaults { defaults in
+            let first = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { "alice" }) { .available }
+            await first.refreshAccount()
+            first.record(.init(kind: .import, endDate: .now, succeeded: true))
+
+            let offline = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { nil }) { .available }
+            await offline.refreshAccount()
+
+            #expect(offline.lastImport != nil)
+        }
+    }
+
+    @Test(arguments: [CloudSyncStatus.Account.noAccount, .restricted, .temporarilyUnavailable, .couldNotDetermine])
+    func `the user is only read from an available account`(account: CloudSyncStatus.Account) async {
+        let status = CloudSyncStatus(mode: .cloudKit, defaults: nil, fetchUserID: {
+            Issue.record("read the user")
+            return nil
+        }) { account }
+
+        await status.refreshAccount()
+    }
+}
+
+@Suite struct `Cloud Sync Events` {
+    @Test
+    func `an event belongs to its own store however the path is spelled`() {
+        let event = CloudSyncStatus.Event(kind: .import, endDate: .now, succeeded: true, storeURL: URL(filePath: "/tmp/a/Test.sqlite"))
+        #expect(event.belongs(toStoreAt: URL(filePath: "/tmp/a/../a/Test.sqlite")))
+        #expect(!event.belongs(toStoreAt: URL(filePath: "/tmp/b/Test.sqlite")))
+    }
+
+    @Test
+    func `an event belongs to any store when either side is unknown`() {
+        let unknown = CloudSyncStatus.Event(kind: .import, endDate: .now, succeeded: true)
+        let known = CloudSyncStatus.Event(kind: .import, endDate: .now, succeeded: true, storeURL: URL(filePath: "/tmp/a/Test.sqlite"))
+        #expect(unknown.belongs(toStoreAt: URL(filePath: "/tmp/b/Test.sqlite")))
+        #expect(known.belongs(toStoreAt: nil))
     }
 }
 

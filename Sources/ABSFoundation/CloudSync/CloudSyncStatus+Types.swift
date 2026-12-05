@@ -38,6 +38,20 @@ extension CloudSyncStatus {
                 return .couldNotDetermine
             }
         }
+
+        /// Identifies the iCloud user signed in to the CloudKit container `identifier`, or to the app's default container
+        /// when `identifier` is `nil`. `nil` when the check fails, such as while offline.
+        ///
+        /// Only call this from a build with the iCloud entitlement: CloudKit traps without it.
+        public static func userID(containerIdentifier identifier: String?) async -> String? {
+            let container = identifier.map(CKContainer.init(identifier:)) ?? .default()
+            do {
+                return try await container.userRecordID().recordName
+            } catch {
+                logger.error("Reading the iCloud user failed: \(error.localizedDescription)")
+                return nil
+            }
+        }
     }
 
     /// Why the store isn't syncing through iCloud. Declared in the order they're reported when several apply.
@@ -145,18 +159,28 @@ extension CloudSyncStatus {
         /// What the user can do about the failure, when there is something.
         public let issue: Issue?
         public let errorDescription: String?
+        /// The store the event belongs to, or `nil` when it couldn't be told.
+        public let storeURL: URL?
 
         public var isFinished: Bool { endDate != nil }
 
-        public init(kind: Kind, endDate: Date?, succeeded: Bool, issue: Issue? = nil, errorDescription: String? = nil) {
+        public init(
+            kind: Kind,
+            endDate: Date?,
+            succeeded: Bool,
+            issue: Issue? = nil,
+            errorDescription: String? = nil,
+            storeURL: URL? = nil
+        ) {
             self.kind = kind
             self.endDate = endDate
             self.succeeded = succeeded
             self.issue = issue
             self.errorDescription = errorDescription
+            self.storeURL = storeURL
         }
 
-        public init?(_ event: NSPersistentCloudKitContainer.Event) {
+        public init?(_ event: NSPersistentCloudKitContainer.Event, storeURL: URL? = nil) {
             let kind: Kind
             switch event.type {
             case .setup: kind = .setup
@@ -172,20 +196,34 @@ extension CloudSyncStatus {
                 endDate: event.endDate,
                 succeeded: event.succeeded,
                 issue: event.error.flatMap(Issue.init(cloudKitError:)),
-                errorDescription: event.error?.localizedDescription
+                errorDescription: event.error?.localizedDescription,
+                storeURL: storeURL
             )
         }
 
-        /// The CloudKit events of every container in the process. SwiftData mirrors through an internal
-        /// `NSPersistentCloudKitContainer`, which still posts them.
+        /// The CloudKit events of the store at `storeURL`, or of every store in the process when it's `nil`. SwiftData
+        /// mirrors through an internal `NSPersistentCloudKitContainer`, which still posts them.
         ///
-        /// Observing starts when this is called, so an event posted before the stream is iterated is still delivered.
-        public static func stream() -> AsyncStream<Event> {
+        /// The store doesn't need to exist yet, and observing starts when this is called, so an event posted before
+        /// the stream is iterated is still delivered. An event whose store can't be told is kept rather than dropped.
+        public static func stream(storeURL: URL? = nil) -> AsyncStream<Event> {
             CloudSyncStatus.notifications(named: NSPersistentCloudKitContainer.eventChangedNotification) { notification in
-                let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
-                    as? NSPersistentCloudKitContainer.Event
-                return event.flatMap { Event($0) }
+                guard let cloudKitEvent = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
+                    as? NSPersistentCloudKitContainer.Event else { return nil }
+                let eventStoreURL = (notification.object as? NSPersistentCloudKitContainer)?
+                    .persistentStoreCoordinator.persistentStores
+                    .first { $0.identifier == cloudKitEvent.storeIdentifier }?
+                    .url
+                guard let event = Event(cloudKitEvent, storeURL: eventStoreURL), event.belongs(toStoreAt: storeURL) else {
+                    return nil
+                }
+                return event
             }
+        }
+
+        func belongs(toStoreAt url: URL?) -> Bool {
+            guard let url, let storeURL else { return true }
+            return url.standardizedFileURL.resolvingSymlinksInPath() == storeURL.standardizedFileURL.resolvingSymlinksInPath()
         }
     }
 

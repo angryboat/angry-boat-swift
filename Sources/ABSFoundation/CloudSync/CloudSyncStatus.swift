@@ -28,7 +28,7 @@ public final class CloudSyncStatus {
 
     /// When the last successful import finished. Kept in `UserDefaults` because events are process-local, so without
     /// it a relaunch looks like sync never happened. Forgotten when the account changes, since it described the
-    /// previous one.
+    /// previous one, including a change made while the app wasn't running.
     public private(set) var lastImport: Date?
 
     /// When the last successful export finished, kept like ``lastImport``.
@@ -40,29 +40,40 @@ public final class CloudSyncStatus {
     private var eventIssues: [Event.Kind: Issue] = [:]
 
     @ObservationIgnored private let fetchAccount: @Sendable () async -> Account
+    @ObservationIgnored private let fetchUserID: @Sendable () async -> String?
+    @ObservationIgnored private let storeURL: URL?
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored let defaultsKey: String
 
     private var lastImportKey: String { "\(defaultsKey).lastImport" }
     private var lastExportKey: String { "\(defaultsKey).lastExport" }
+    private var userIDKey: String { "\(defaultsKey).userID" }
 
     /// Creates a status that reads the account with `fetchAccount`, which is only called when `mode` is
     /// ``DataStoreManager/Mode/cloudKit``, so builds without the iCloud entitlement never touch CloudKit.
     ///
     /// - Parameters:
     ///   - mode: How the store was opened.
+    ///   - storeURL: The store whose sync events count, or `nil` to count those of every store in the process.
     ///   - defaults: Where ``lastImport`` and ``lastExport`` are kept across launches, or `nil` to keep them in memory.
     ///   - defaultsKey: Prefixes the keys in `defaults`. Give each store its own so their timestamps stay apart.
+    ///   - fetchUserID: Identifies the signed-in iCloud user, so an account switched while the app wasn't running
+    ///     still forgets the previous account's timestamps. Called only once the account is available; `nil` when it
+    ///     can't tell.
     ///   - fetchAccount: Reads the current iCloud account.
     public init(
         mode: DataStoreManager.Mode,
+        storeURL: URL? = nil,
         defaults: UserDefaults? = .standard,
         defaultsKey: String = "CloudSyncStatus",
+        fetchUserID: @escaping @Sendable () async -> String? = { nil },
         fetchAccount: @escaping @Sendable () async -> Account
     ) {
         self.mode = mode
+        self.storeURL = storeURL
         self.defaults = defaults
         self.defaultsKey = defaultsKey
+        self.fetchUserID = fetchUserID
         self.fetchAccount = fetchAccount
         self.lastImport = defaults?.object(forKey: "\(defaultsKey).lastImport") as? Date
         self.lastExport = defaults?.object(forKey: "\(defaultsKey).lastExport") as? Date
@@ -72,25 +83,41 @@ public final class CloudSyncStatus {
     public convenience init(
         mode: DataStoreManager.Mode,
         cloudKit: DataStoreManager.Configuration.CloudKit,
+        storeURL: URL? = nil,
         defaults: UserDefaults? = .standard,
         defaultsKey: String = "CloudSyncStatus"
     ) {
         let identifier = Self.containerIdentifier(cloudKit)
-        self.init(mode: cloudKit == .disabled ? .local : mode, defaults: defaults, defaultsKey: defaultsKey) {
-            await Account.current(containerIdentifier: identifier)
-        }
+        self.init(
+            mode: cloudKit == .disabled ? .local : mode,
+            storeURL: storeURL,
+            defaults: defaults,
+            defaultsKey: defaultsKey,
+            fetchUserID: { await Account.userID(containerIdentifier: identifier) },
+            fetchAccount: { await Account.current(containerIdentifier: identifier) }
+        )
     }
 
-    /// Creates a status for the store `dataStore` opened, or `nil` until it has loaded one. Its timestamps are kept
-    /// under the store file's name.
+    /// Creates a status for the store `dataStore` opened, or `nil` until it has loaded one. It counts only that
+    /// store's sync events, and keeps its timestamps under the store's path.
     public convenience init?(dataStore: DataStoreManager, defaults: UserDefaults? = .standard) {
         guard let mode = dataStore.mode else { return nil }
+        let storeURL = dataStore.configuration.storeURL
         self.init(
             mode: mode,
             cloudKit: dataStore.configuration.cloudKit,
+            storeURL: storeURL,
             defaults: defaults,
-            defaultsKey: "CloudSyncStatus.\(dataStore.configuration.storeURL.lastPathComponent)"
+            defaultsKey: Self.defaultsKey(forStoreAt: storeURL)
         )
+    }
+
+    /// Relative to the home directory because on iOS the app container's path changes when the app updates.
+    nonisolated static func defaultsKey(forStoreAt storeURL: URL, home: URL = .homeDirectory) -> String {
+        let path = storeURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let homePath = home.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        let key = path.hasPrefix(homePath) ? String(path.dropFirst(homePath.count)) : path
+        return "CloudSyncStatus.\(key)"
     }
 
     nonisolated static func containerIdentifier(_ cloudKit: DataStoreManager.Configuration.CloudKit) -> String? {
@@ -109,7 +136,7 @@ public final class CloudSyncStatus {
     public func observe() async {
         guard mode == .cloudKit else { return }
         async let accountChanges: Void = followAccount()
-        async let syncEvents: Void = followSyncEvents(Event.stream())
+        async let syncEvents: Void = followSyncEvents(Event.stream(storeURL: storeURL))
         _ = await (accountChanges, syncEvents)
     }
 
@@ -131,6 +158,11 @@ public final class CloudSyncStatus {
 
     func refreshAccount() async {
         account = await fetchAccount()
+        guard account == .available, let userID = await fetchUserID() else { return }
+        if let previous = defaults?.string(forKey: userIDKey), previous != userID {
+            forgetTimestamps()
+        }
+        defaults?.set(userID, forKey: userIDKey)
     }
 
     /// Errors and timestamps from the previous account say nothing about the new one, and neither does its status
@@ -139,11 +171,15 @@ public final class CloudSyncStatus {
         account = nil
         eventIssues = [:]
         lastFailure = nil
+        forgetTimestamps()
+        await refreshAccount()
+    }
+
+    private func forgetTimestamps() {
         lastImport = nil
         lastExport = nil
         defaults?.removeObject(forKey: lastImportKey)
         defaults?.removeObject(forKey: lastExportKey)
-        await refreshAccount()
     }
 
     /// A success clears that kind of event's issue. A failure CloudKit may recover from on its own leaves the last
