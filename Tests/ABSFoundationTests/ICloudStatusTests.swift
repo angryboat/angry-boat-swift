@@ -37,6 +37,17 @@ import ABSFoundation
     }
 
     @Test(arguments: [
+        (CKAccountStatus.available, ICloudStatus.Account.available),
+        (.noAccount, .noAccount),
+        (.restricted, .restricted),
+        (.temporarilyUnavailable, .temporarilyUnavailable),
+        (.couldNotDetermine, .couldNotDetermine),
+    ])
+    func `account mirrors the cloudkit status`(status: CKAccountStatus, expected: ICloudStatus.Account) {
+        #expect(ICloudStatus.Account(status) == expected)
+    }
+
+    @Test(arguments: [
         (CKError.Code.quotaExceeded, ICloudStatus.Issue?.some(.quotaExceeded)),
         (.notAuthenticated, .noAccount),
         (.accountTemporarilyUnavailable, .accountNeedsAttention),
@@ -173,6 +184,7 @@ import ABSFoundation
     func `a data store with cloudkit disabled reports disabled`() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ICloudStatusTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
         let manager = DataStoreManager(configuration: .init(
             versionedSchema: TestSchemaV1.self,
             storeURL: directory.appendingPathComponent("Test.sqlite"),
