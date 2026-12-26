@@ -66,6 +66,8 @@ extension CloudSyncStatus {
         case accountNeedsAttention
         /// iCloud storage is full.
         case quotaExceeded
+        /// Sync keeps failing for a reason that isn't one of the others, and not because iCloud can't be reached.
+        case syncFailing
         /// CloudKit is off by configuration or for an in-memory store.
         case disabled
 
@@ -146,7 +148,7 @@ extension CloudSyncStatus {
 
     /// One `NSPersistentCloudKitContainer` setup, import or export, as a value that can cross isolation boundaries.
     public struct Event : Sendable, Equatable {
-        public enum Kind : Sendable, Hashable {
+        public enum Kind : String, Sendable, CaseIterable {
             case setup
             case `import`
             case export
@@ -158,6 +160,8 @@ extension CloudSyncStatus {
         public let succeeded: Bool
         /// What the user can do about the failure, when there is something.
         public let issue: Issue?
+        /// Whether the failure is expected to pass without anyone fixing anything, like being offline.
+        public let isTransient: Bool
         public let errorDescription: String?
         /// The store the event belongs to, or `nil` when it couldn't be told.
         public let storeURL: URL?
@@ -169,6 +173,7 @@ extension CloudSyncStatus {
             endDate: Date?,
             succeeded: Bool,
             issue: Issue? = nil,
+            isTransient: Bool = false,
             errorDescription: String? = nil,
             storeURL: URL? = nil
         ) {
@@ -176,6 +181,7 @@ extension CloudSyncStatus {
             self.endDate = endDate
             self.succeeded = succeeded
             self.issue = issue
+            self.isTransient = isTransient
             self.errorDescription = errorDescription
             self.storeURL = storeURL
         }
@@ -196,9 +202,31 @@ extension CloudSyncStatus {
                 endDate: event.endDate,
                 succeeded: event.succeeded,
                 issue: event.error.flatMap(Issue.init(cloudKitError:)),
+                isTransient: event.error.map(Self.isTransient) ?? false,
                 errorDescription: event.error?.localizedDescription,
                 storeURL: storeURL
             )
+        }
+
+        /// Whether `error` means CloudKit couldn't be reached, asked the app to slow down, or was interrupted. A partial
+        /// failure is transient only when every item that caused it is.
+        static func isTransient(_ error: any Error) -> Bool {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain { return true }
+            if nsError.domain == CKError.errorDomain {
+                switch CKError.Code(rawValue: nsError.code) {
+                case .networkUnavailable, .networkFailure, .serviceUnavailable, .serverResponseLost,
+                     .requestRateLimited, .zoneBusy, .operationCancelled:
+                    return true
+                case .partialFailure:
+                    let causes = (nsError.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: any Error] ?? [:])
+                        .values.filter { ($0 as? CKError)?.code != .batchRequestFailed }
+                    return !causes.isEmpty && causes.allSatisfy(isTransient)
+                default:
+                    break
+                }
+            }
+            return nsError.underlyingErrors.contains(where: isTransient)
         }
 
         /// The CloudKit events of the store at `storeURL`, or of every store in the process when it's `nil`. SwiftData

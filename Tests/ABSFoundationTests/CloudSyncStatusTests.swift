@@ -194,6 +194,153 @@ import ABSFoundation
         #expect(status.lastFailure?.message == "offline")
     }
 
+    private func fail(_ status: CloudSyncStatus, _ kind: CloudSyncStatus.Event.Kind, times: Int = 1, isTransient: Bool = false) {
+        for _ in 0..<times {
+            status.record(.init(kind: kind, endDate: .now, succeeded: false, isTransient: isTransient))
+        }
+    }
+
+    @Test(arguments: CloudSyncStatus.Event.Kind.allCases)
+    func `repeated unexplained failures read as failing until that kind succeeds`(kind: CloudSyncStatus.Event.Kind) async {
+        let status = status()
+        await status.refreshAccount()
+
+        fail(status, kind, times: CloudSyncStatus.failingThreshold - 1)
+        #expect(status.state == .syncing)
+
+        fail(status, kind)
+        #expect(status.state == .notSyncing(.syncFailing))
+
+        status.record(.init(kind: kind, endDate: .now, succeeded: true))
+        #expect(status.state == .syncing)
+
+        fail(status, kind, times: CloudSyncStatus.failingThreshold - 1)
+        #expect(status.state == .syncing)
+    }
+
+    @Test
+    func `failures of different kinds aren't added up`() async {
+        let status = status()
+        await status.refreshAccount()
+
+        fail(status, .import, times: CloudSyncStatus.failingThreshold - 1)
+        fail(status, .export, times: CloudSyncStatus.failingThreshold - 1)
+
+        #expect(status.state == .syncing)
+    }
+
+    @Test
+    func `another kind's success doesn't hide a failing one`() async {
+        let status = status()
+        await status.refreshAccount()
+
+        fail(status, .export, times: CloudSyncStatus.failingThreshold)
+        status.record(.init(kind: .import, endDate: .now, succeeded: true))
+        status.record(.init(kind: .setup, endDate: .now, succeeded: true))
+
+        #expect(status.state == .notSyncing(.syncFailing))
+    }
+
+    @Test(arguments: [CloudSyncStatus.Event.Kind.import, .export])
+    func `an import or export that succeeds proves setup works`(kind: CloudSyncStatus.Event.Kind) async {
+        let status = status()
+        await status.refreshAccount()
+        fail(status, .setup, times: CloudSyncStatus.failingThreshold)
+
+        status.record(.init(kind: kind, endDate: .now, succeeded: true))
+
+        #expect(status.state == .syncing)
+        #expect(status.lastFailure == nil)
+    }
+
+    @Test
+    func `transient failures never read as failing`() async {
+        let status = status()
+        await status.refreshAccount()
+
+        fail(status, .export, times: CloudSyncStatus.failingThreshold * 10, isTransient: true)
+
+        #expect(status.state == .syncing)
+        #expect(status.lastFailure != nil)
+    }
+
+    @Test
+    func `transient failures don't interrupt a run of unexplained ones`() async {
+        let status = status()
+        await status.refreshAccount()
+
+        fail(status, .export, times: CloudSyncStatus.failingThreshold - 1)
+        fail(status, .export, isTransient: true)
+        #expect(status.state == .syncing)
+
+        fail(status, .export)
+        #expect(status.state == .notSyncing(.syncFailing))
+    }
+
+    @Test
+    func `a known issue replaces failing and restarts the count`() async {
+        let status = status()
+        await status.refreshAccount()
+        fail(status, .export, times: CloudSyncStatus.failingThreshold)
+
+        status.record(.init(kind: .export, endDate: .now, succeeded: false, issue: .quotaExceeded))
+        fail(status, .export, times: CloudSyncStatus.failingThreshold - 1)
+        #expect(status.state == .notSyncing(.quotaExceeded))
+
+        fail(status, .export)
+        #expect(status.state == .notSyncing(.syncFailing))
+    }
+
+    @Test
+    func `failures are counted across launches`() async throws {
+        try await withDefaults { defaults in
+            for _ in 1..<CloudSyncStatus.failingThreshold {
+                let status = status(defaults: defaults)
+                await status.refreshAccount()
+                fail(status, .export)
+                #expect(status.state == .syncing)
+            }
+            fail(status(defaults: defaults), .export)
+
+            let relaunched = status(defaults: defaults)
+            await relaunched.refreshAccount()
+            #expect(relaunched.state == .notSyncing(.syncFailing))
+
+            relaunched.record(.init(kind: .export, endDate: .now, succeeded: true))
+            let recovered = status(defaults: defaults)
+            await recovered.refreshAccount()
+            #expect(recovered.state == .syncing)
+        }
+    }
+
+    @Test
+    func `an account change forgets repeated failures`() async throws {
+        try await withDefaults { defaults in
+            let status = status(defaults: defaults)
+            fail(status, .export, times: CloudSyncStatus.failingThreshold)
+
+            await status.accountChanged()
+            #expect(status.state == .syncing)
+
+            fail(status, .export, times: CloudSyncStatus.failingThreshold - 1)
+            #expect(status.state == .syncing)
+        }
+    }
+
+    @Test
+    func `a different user at launch forgets repeated failures`() async throws {
+        try await withDefaults { defaults in
+            let first = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { "alice" }) { .available }
+            await first.refreshAccount()
+            fail(first, .export, times: CloudSyncStatus.failingThreshold)
+
+            let relaunched = CloudSyncStatus(mode: .cloudKit, defaults: defaults, fetchUserID: { "bob" }) { .available }
+            await relaunched.refreshAccount()
+
+            #expect(relaunched.state == .syncing)
+        }
+    }
+
     @Test
     func `an account change forgets what described the previous account`() async throws {
         try await withDefaults { defaults in
@@ -372,6 +519,49 @@ import ABSFoundation
 }
 
 @Suite struct `Cloud Sync Events` {
+    private static func cloudKitError(_ code: CKError.Code, userInfo: [String: Any] = [:]) -> NSError {
+        NSError(domain: CKError.errorDomain, code: code.rawValue, userInfo: userInfo)
+    }
+
+    private static func partialFailure(_ codes: CKError.Code...) -> NSError {
+        let items = Dictionary(uniqueKeysWithValues: codes.enumerated().map { index, code in
+            (AnyHashable(index), cloudKitError(code) as any Error)
+        })
+        return cloudKitError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: items])
+    }
+
+    @Test(arguments: [
+        (CKError.Code.networkUnavailable, true),
+        (.networkFailure, true),
+        (.serviceUnavailable, true),
+        (.serverResponseLost, true),
+        (.requestRateLimited, true),
+        (.zoneBusy, true),
+        (.operationCancelled, true),
+        (.partialFailure, false),
+        (.invalidArguments, false),
+        (.serverRejectedRequest, false),
+        (.internalError, false),
+    ])
+    func `only errors that pass on their own are transient`(code: CKError.Code, expected: Bool) {
+        #expect(CloudSyncStatus.Event.isTransient(Self.cloudKitError(code)) == expected)
+    }
+
+    @Test
+    func `a partial failure is transient only when every cause is`() {
+        #expect(CloudSyncStatus.Event.isTransient(Self.partialFailure(.networkFailure, .batchRequestFailed)))
+        #expect(!CloudSyncStatus.Event.isTransient(Self.partialFailure(.networkFailure, .invalidArguments)))
+        #expect(!CloudSyncStatus.Event.isTransient(Self.partialFailure(.batchRequestFailed)))
+    }
+
+    @Test
+    func `a transient error is found when it's wrapped`() {
+        let offline = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        let wrapped = NSError(domain: NSCocoaErrorDomain, code: 1, userInfo: [NSUnderlyingErrorKey: offline])
+        #expect(CloudSyncStatus.Event.isTransient(wrapped))
+        #expect(!CloudSyncStatus.Event.isTransient(NSError(domain: NSCocoaErrorDomain, code: 1)))
+    }
+
     @Test
     func `an event belongs to its own store however the path is spelled`() {
         let event = CloudSyncStatus.Event(kind: .import, endDate: .now, succeeded: true, storeURL: URL(filePath: "/tmp/a/Test.sqlite"))

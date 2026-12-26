@@ -34,10 +34,18 @@ public final class CloudSyncStatus {
     /// When the last successful export finished, kept like ``lastImport``.
     public private(set) var lastExport: Date?
 
-    /// The most recent failed event, cleared by the next event of the same kind that succeeds.
+    /// The most recent failed event, cleared by the next event of the same kind that succeeds. A failed setup is also
+    /// cleared by an import or export that succeeds.
     public private(set) var lastFailure: Failure?
 
     private var eventIssues: [Event.Kind: Issue] = [:]
+
+    /// How many times in a row a kind of event has to fail for no known reason before it's an ``Issue/syncFailing``.
+    nonisolated static let failingThreshold = 3
+
+    /// Unexplained failures since the last success. Kept in `defaults` so a relaunch doesn't report a sync that never
+    /// works as working until it has failed enough times again.
+    @ObservationIgnored private var unexplainedFailures: [Event.Kind: Int] = [:]
 
     @ObservationIgnored private let fetchAccount: @Sendable () async -> Account
     @ObservationIgnored private let fetchUserID: @Sendable () async -> String?
@@ -49,16 +57,21 @@ public final class CloudSyncStatus {
     private var lastExportKey: String { "\(defaultsKey).lastExport" }
     private var userIDKey: String { "\(defaultsKey).userID" }
 
+    nonisolated private static func failuresKey(_ kind: Event.Kind, defaultsKey: String) -> String {
+        "\(defaultsKey).unexplainedFailures.\(kind.rawValue)"
+    }
+
     /// Creates a status that reads the account with `fetchAccount`, which is only called when `mode` is
     /// ``DataStoreManager/Mode/cloudKit``, so builds without the iCloud entitlement never touch CloudKit.
     ///
     /// - Parameters:
     ///   - mode: How the store was opened.
     ///   - storeURL: The store whose sync events count, or `nil` to count those of every store in the process.
-    ///   - defaults: Where ``lastImport`` and ``lastExport`` are kept across launches, or `nil` to keep them in memory.
-    ///   - defaultsKey: Prefixes the keys in `defaults`. Give each store its own so their timestamps stay apart.
+    ///   - defaults: Where ``lastImport``, ``lastExport`` and the count of repeated failures are kept across launches,
+    ///     or `nil` to keep them in memory.
+    ///   - defaultsKey: Prefixes the keys in `defaults`. Give each store its own so their histories stay apart.
     ///   - fetchUserID: Identifies the signed-in iCloud user, so an account switched while the app wasn't running
-    ///     still forgets the previous account's timestamps. Called only once the account is available; `nil` when it
+    ///     still forgets the previous account's history. Called only once the account is available; `nil` when it
     ///     can't tell.
     ///   - fetchAccount: Reads the current iCloud account.
     public init(
@@ -77,6 +90,13 @@ public final class CloudSyncStatus {
         self.fetchAccount = fetchAccount
         self.lastImport = defaults?.object(forKey: "\(defaultsKey).lastImport") as? Date
         self.lastExport = defaults?.object(forKey: "\(defaultsKey).lastExport") as? Date
+        for kind in Event.Kind.allCases {
+            let count = defaults?.integer(forKey: Self.failuresKey(kind, defaultsKey: defaultsKey)) ?? 0
+            unexplainedFailures[kind] = count
+            if count >= Self.failingThreshold {
+                eventIssues[kind] = .syncFailing
+            }
+        }
     }
 
     /// Creates a status that reads the account of the container `cloudKit` names.
@@ -99,7 +119,7 @@ public final class CloudSyncStatus {
     }
 
     /// Creates a status for the store `dataStore` opened, or `nil` until it has loaded one. It counts only that
-    /// store's sync events, and keeps its timestamps under the store's path.
+    /// store's sync events, and keeps its history under the store's path.
     public convenience init?(dataStore: DataStoreManager, defaults: UserDefaults? = .standard) {
         guard let mode = dataStore.mode else { return nil }
         let storeURL = dataStore.configuration.storeURL
@@ -160,45 +180,83 @@ public final class CloudSyncStatus {
         account = await fetchAccount()
         guard account == .available, let userID = await fetchUserID() else { return }
         if let previous = defaults?.string(forKey: userIDKey), previous != userID {
-            forgetTimestamps()
+            forgetHistory()
         }
         defaults?.set(userID, forKey: userIDKey)
     }
 
-    /// Errors and timestamps from the previous account say nothing about the new one, and neither does its status
-    /// until the recheck answers.
+    /// History from the previous account says nothing about the new one, and neither does its status until the recheck
+    /// answers.
     func accountChanged() async {
         account = nil
-        eventIssues = [:]
-        lastFailure = nil
-        forgetTimestamps()
+        forgetHistory()
         await refreshAccount()
     }
 
-    private func forgetTimestamps() {
+    private func forgetHistory() {
+        eventIssues = [:]
+        lastFailure = nil
+        Event.Kind.allCases.forEach { setUnexplainedFailures(0, for: $0) }
         lastImport = nil
         lastExport = nil
         defaults?.removeObject(forKey: lastImportKey)
         defaults?.removeObject(forKey: lastExportKey)
     }
 
-    /// A success clears that kind of event's issue. A failure CloudKit may recover from on its own leaves the last
-    /// known issue in place.
+    private func setUnexplainedFailures(_ count: Int, for kind: Event.Kind) {
+        guard unexplainedFailures[kind, default: 0] != count else { return }
+        unexplainedFailures[kind] = count
+        let key = Self.failuresKey(kind, defaultsKey: defaultsKey)
+        if count == 0 {
+            defaults?.removeObject(forKey: key)
+        } else {
+            defaults?.set(count, forKey: key)
+        }
+    }
+
+    private func setEventIssue(_ issue: Issue?, for kind: Event.Kind) {
+        // The dictionary subscript notifies observers even when the value doesn't change.
+        guard eventIssues[kind] != issue else { return }
+        eventIssues[kind] = issue
+    }
+
+    private func recordFailure(_ event: Event) {
+        if let issue = event.issue {
+            setUnexplainedFailures(0, for: event.kind)
+            setEventIssue(issue, for: event.kind)
+            return
+        }
+        guard !event.isTransient else { return }
+        let count = min(unexplainedFailures[event.kind, default: 0] + 1, Self.failingThreshold)
+        setUnexplainedFailures(count, for: event.kind)
+        if count == Self.failingThreshold {
+            setEventIssue(.syncFailing, for: event.kind)
+        }
+    }
+
+    private func clearFailures(of kind: Event.Kind) {
+        setUnexplainedFailures(0, for: kind)
+        setEventIssue(nil, for: kind)
+        if lastFailure?.kind == kind {
+            lastFailure = nil
+        }
+    }
+
+    /// A success clears that kind of event's issue. An import or export that succeeds clears setup's too: it can't
+    /// without a working setup, whose own success usually comes while the store loads, before anything observes it.
+    ///
+    /// A failure with no known reason leaves the last known issue in place until enough of them in a row show that
+    /// something else is wrong. Transient failures neither count towards that nor interrupt it.
     func record(_ event: Event) {
         guard let endDate = event.endDate else { return }
         guard event.succeeded else {
             lastFailure = Failure(kind: event.kind, date: endDate, issue: event.issue, message: event.errorDescription)
-            if let issue = event.issue {
-                eventIssues[event.kind] = issue
-            }
+            recordFailure(event)
             return
         }
-        // The dictionary subscript notifies observers even when the value doesn't change.
-        if eventIssues[event.kind] != nil {
-            eventIssues[event.kind] = nil
-        }
-        if lastFailure?.kind == event.kind {
-            lastFailure = nil
+        clearFailures(of: event.kind)
+        if event.kind != .setup {
+            clearFailures(of: .setup)
         }
         switch event.kind {
         case .import:
